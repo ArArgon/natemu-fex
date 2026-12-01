@@ -1243,7 +1243,8 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
-  ClearICache(CodeBegin, CodeOnlySize);
+  // natemu fexc: no ClearICache (sys_icache_invalidate) of the block: fexc only emits it and never runs it. Its caller copies
+  // the words into the code object, and natemu, which runs them, does its own cache maintenance where it places them.
 
 #ifdef VIXL_DISASSEMBLER
   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
