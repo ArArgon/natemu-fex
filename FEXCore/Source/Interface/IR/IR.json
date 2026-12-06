@@ -3026,6 +3026,18 @@
                 ],
         "HasSideEffects": true
       },
+      "FexcLdmxcsr GPR:$MXCSR": {
+        "Desc": ["natemu slice1: (V)LDMXCSR in translated code. When bits 31:6 match CPUState::mxcsr, clears FPSR/SIMD_FLAGS and",
+                 "stores MXCSR; else branches to its LDMXCSR stub. Its JIT form is natemu's (fexc_sites.inc)"
+                ],
+        "HasSideEffects": true
+      },
+      "FexcCr8Write GPR:$Val": {
+        "Desc": ["natemu slice1: MOV CR8, r64 in translated CPL-0 code. If Val < 16 and not lowering TPR while IRR is pending,",
+                 "commits (Val << 4) to FEXC_CR8; else branches to its CR8 stub. Its JIT form is natemu's (fexc_sites.inc)"
+                ],
+        "HasSideEffects": true
+      },
       "FexcX87Slot FPR:$Value, u8:$Register": {
         "Desc": ["natemu slice1 (M2 task 4): emits no code. At the end of a guest instruction: x87 register $Register (its number, not",
                  "its place on the stack) held $Value at the instruction's start and the guest state does not hold it yet. The use",

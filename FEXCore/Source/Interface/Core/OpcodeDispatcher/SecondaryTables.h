@@ -13,7 +13,9 @@ constexpr DispatchTableEntry OpDispatch_TwoByteOpTable[] = {
   {0x19, 7, &OpDispatchBuilder::NOPOp}, // NOP with ModRM
 
   {0x20, 1, &OpDispatchBuilder::FexcMovFromCROp},
-  {0x21, 3, &OpDispatchBuilder::PermissionRestrictedOp},
+  {0x21, 1, &OpDispatchBuilder::PermissionRestrictedOp},
+  {0x22, 1, &OpDispatchBuilder::FexcMovToCROp},
+  {0x23, 1, &OpDispatchBuilder::PermissionRestrictedOp},
 
   {0x30, 1, &OpDispatchBuilder::PermissionRestrictedOp},
   {0x31, 1, &OpDispatchBuilder::RDTSCOp},

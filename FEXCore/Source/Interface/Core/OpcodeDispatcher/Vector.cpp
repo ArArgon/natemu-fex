@@ -3458,6 +3458,10 @@ void OpDispatchBuilder::UCOMISxOp(OpcodeArgs, IR::OpSize ElementSize) {
 
 void OpDispatchBuilder::LDMXCSR(OpcodeArgs) {
   Ref Dest = LoadSourceGPR_WithOpSize(Op, Op->Dest, OpSize::i32Bit, Op->Flags);
+  if (fexc_slice1) {
+    _FexcLdmxcsr(Dest);
+    return;
+  }
   RestoreMXCSRState(Dest);
 }
 

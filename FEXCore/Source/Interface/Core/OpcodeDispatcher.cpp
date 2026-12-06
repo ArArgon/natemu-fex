@@ -5380,6 +5380,20 @@ void OpDispatchBuilder::Prefetch(OpcodeArgs, bool ForStore, bool Stream, uint8_t
 }
 
 void OpDispatchBuilder::RDTSCPOp(OpcodeArgs) {
+  if (fexc_slice1) {
+    static_assert(offsetof(Core::CPUState, _pad1) == FEXC_TSC_OFFSET);
+    static_assert(offsetof(Core::CPUState, gregs[5]) == FEXC_TSC_AUX);
+    auto V = _CycleCounter(true);
+    auto A = _Lshr(OpSize::i64Bit, _UMulH(OpSize::i64Bit, V, Constant(0xAAAA'AAAA'AAAA'AAABull)), Constant(1));
+    auto R = _Sub(OpSize::i64Bit, V, _Mul(OpSize::i64Bit, A, Constant(3)));
+    auto Low = _Add(OpSize::i64Bit, _Mul(OpSize::i64Bit, R, Constant(41)), _Lshr(OpSize::i64Bit, R, Constant(1)));
+    auto T = _Add(OpSize::i64Bit, _Add(OpSize::i64Bit, _Mul(OpSize::i64Bit, A, Constant(125)), Low),
+                  _LoadContextGPR(OpSize::i64Bit, FEXC_TSC_OFFSET));
+    StoreGPRRegister(X86State::REG_RAX, _Bfe(OpSize::i64Bit, 32, 0, T));
+    StoreGPRRegister(X86State::REG_RCX, _LoadContextGPR(OpSize::i32Bit, FEXC_TSC_AUX));
+    StoreGPRRegister(X86State::REG_RDX, _Lshr(OpSize::i64Bit, T, Constant(32)));
+    return;
+  }
   // RDTSCP is slightly different than RDTSC
   // IA32_TSC_AUX is returned in RCX
   // All previous loads are globally visible
@@ -5537,13 +5551,29 @@ void OpDispatchBuilder::FexcSwapGSOp(OpcodeArgs) {
 // FEXC_CR2 (FEX's State.L1Mask, which no generated code uses), written by the resident at every entry into a CPL-0 block
 // (only the resident changes CR2: a #PF delivery or MOV to CR2, each followed by an entry). The register is ModRM.rm.
 void OpDispatchBuilder::FexcMovFromCROp(OpcodeArgs) {
-  // Only MOV r64, CR2 (ModRM mod 11, reg 2, no REX.R) of a CPL-0 request, whatever the allowlist let through.
+  // Only MOV r64, CR2 or CR8 (ModRM mod 11) of a CPL-0 request, whatever the allowlist let through.
   const bool Cr2 = (Op->ModRM >> 3) == 0x1A && !(Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_XGPR_R);
-  if (!fexc_slice1 || !Cr2 || !fexc_cpl0) {
+  const bool Cr8 = (Op->ModRM >> 3) == 0x18 && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_XGPR_R);
+  if (!fexc_slice1 || (!Cr2 && !Cr8) || !fexc_cpl0) {
     return PermissionRestrictedOp(Op);
+  }
+  if (Cr8) {
+    static_assert(offsetof(Core::CPUState, callret_sp) + 5 == FEXC_CR8);
+    StoreResultGPR_WithOpSize(Op, Op->Src[0], _Lshr(OpSize::i64Bit, _LoadContextGPR(OpSize::i8Bit, FEXC_CR8), Constant(4)), OpSize::i64Bit);
+    return;
   }
   static_assert(offsetof(Core::CPUState, L1Mask) == FEXC_CR2);
   StoreResultGPR_WithOpSize(Op, Op->Src[0], _LoadContextGPR(OpSize::i64Bit, FEXC_CR2), OpSize::i64Bit);
+}
+
+void OpDispatchBuilder::FexcMovToCROp(OpcodeArgs) {
+  const bool Cr8 = (Op->ModRM >> 3) == 0x18 && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_XGPR_R);
+  if (!fexc_slice1 || !Cr8 || !fexc_cpl0) {
+    return PermissionRestrictedOp(Op);
+  }
+  static_assert(offsetof(Core::CPUState, callret_sp) + 5 == FEXC_CR8);
+  static_assert(offsetof(Core::CPUState, callret_sp) + 6 == FEXC_IRR_ANY);
+  _FexcCr8Write(LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i64Bit, Op->Flags));
 }
 
 // natemu slice1 (perf P2): VERW m16 translated inline, only where the allowlist lets it through (fexc_slice1.inc: a CPL-0
