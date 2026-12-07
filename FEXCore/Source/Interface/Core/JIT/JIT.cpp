@@ -1085,6 +1085,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       const auto& C = FexcCarried[BlockIROp->ID];
       FexcAlignedMask = !C.Bad && C.Seen ? C.Mask : 0;
     }
+    if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
       FexcEnsureRoom(0);
       if (fexc_slice1) FexcBeforeOp(IROp, CodeNode);

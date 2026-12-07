@@ -1,3 +1,4 @@
+#include <fexc_hook.h>
 // SPDX-License-Identifier: MIT
 /*
 $info$
@@ -150,6 +151,21 @@ DEF_OP(SetRoundingMode) {
 
 DEF_OP(PushRoundingMode) {
   auto Op = IROp->C<IR::IROp_PushRoundingMode>();
+  if (FexcX87TrapFlags()) {
+    ldr(TMP1.W(), STATE, FEXC_SSE_FPCR_TARGET);
+    if (Op->RoundMode == 3) {
+      orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, uint64_t(3) << 22);
+    } else if (Op->RoundMode == 0) {
+      and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, ~(uint64_t(3) << 22));
+    } else {
+      LOGMAN_THROW_A_FMT(Op->RoundMode == 1 || Op->RoundMode == 2, "expect a valid round mode");
+      and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, ~(uint64_t(3) << 22));
+      orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, uint64_t(Op->RoundMode == 2 ? 1 : 2) << 22);
+    }
+    str(TMP1.W(), STATE, FEXC_CUR_FPCR);
+    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    return;
+  }
   auto Dest = GetReg(Node);
 
   // Save the old rounding mode
@@ -177,6 +193,12 @@ DEF_OP(PushRoundingMode) {
 }
 
 DEF_OP(PopRoundingMode) {
+  if (FexcX87TrapFlags()) {
+    ldr(TMP1.W(), STATE, FEXC_SSE_FPCR_TARGET);
+    str(TMP1.W(), STATE, FEXC_CUR_FPCR);
+    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    return;
+  }
   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
   msr(ARMEmitter::SystemRegister::FPCR, GetReg(Op->FPCR));
 }
