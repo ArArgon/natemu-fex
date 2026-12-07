@@ -2287,21 +2287,25 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, NeedsHighAddrBytes);
   auto Mask = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
 
-  // natemu slice1 (gather plan, natemu docs/restructure/gather-fast-path-plan.md 2.1): only with `--bulk` (never a step), in
-  // 64-bit code, without 0x67, FS or GS and without --no-inline-gather does a gather reach here (the allowlist cuts every
-  // other one, fexc_slice1.inc): each element of the form, lowest first, is its index sign-extended (32-bit indices), scaled
-  // and added to base + displacement, then `FexcGatherLoad` (no access when its mask element's sign bit is clear) into a
-  // zero vector; the loaded elements are blended into the old destination by the mask's sign bits, so a masked-off element
-  // keeps it. The destination, the zeroed mask and the upper halves are written only after the last element's load: at every
-  // element's site the guest state is the state before the gather (a fault there runs the gather alone, through the
-  // resident's transaction, which gives the SDM's partial progress).
+  // natemu slice1 (gather plan, natemu docs/restructure/gather-fast-path-plan.md 2.1): only with `--bulk` (never a step),
+  // without 0x67, FS or GS and without --no-inline-gather does a gather reach here (the allowlist cuts every
+  // other one, fexc_slice1.inc): each element of the form, lowest first, is its index (sign-extended from 32 bits in 64-bit
+  // mode, truncated/wrapped at 32 bits in 32-bit mode), scaled and added to base + displacement in AddrOpSize, then
+  // `FexcGatherLoad` (no access when its mask element's sign bit is clear) into a zero vector; the loaded elements are
+  // blended into the old destination by the mask's sign bits, so a masked-off element keeps it. The destination, the zeroed
+  // mask and the upper halves are written only after the last element's load: at every element's site the guest state is the
+  // state before the gather (a fault there runs the gather alone, through the resident's transaction, which gives the SDM's
+  // partial progress).
   if (fexc_slice1) {
-    const bool Inline = Is64BitMode && !(Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) &&
+    const bool Inline = !(Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) &&
                         !(Op->Flags & X86Tables::DecodeFlags::FLAG_SEGMENTS) && !fexc_no_inline_gather && fexc_bulk;
     LOGMAN_THROW_A_FMT(Inline, "natemu: a gather outside the inline conditions reached the dispatcher (the allowlist cuts it)");
+    const OpSize AddrOpSize = Is64BitMode ? OpSize::i64Bit : OpSize::i32Bit;
     Ref Base = VSIB.BaseAddr;
     if (VSIB.Displacement) {
-      Base = Base ? Add(OpSize::i64Bit, Base, VSIB.Displacement) : Constant(VSIB.Displacement);
+      const uint64_t Disp = Is64BitMode ? static_cast<uint64_t>(static_cast<int64_t>(VSIB.Displacement))
+                                        : static_cast<uint64_t>(static_cast<uint32_t>(VSIB.Displacement));
+      Base = Base ? Add(AddrOpSize, Base, Disp) : Constant(Disp);
     }
     const size_t Ew = IR::OpSizeToSize(ElementLoadSize), Iw = IR::OpSizeToSize(AddrElementSize);
     const size_t N = IR::OpSizeToSize(Size) / std::max(Ew, Iw), PerData = 16 / Ew, PerIndex = 16 / Iw;
@@ -2310,11 +2314,12 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
     Ref Loaded[2] = {Zero, Zero};
     for (size_t i = 0; i < N; ++i) {
       Ref Index = _VExtractToGPR(OpSize::i128Bit, AddrElementSize, i < PerIndex ? VSIB.Low : VSIB.High, uint8_t(i % PerIndex));
-      if (Iw == 4) {
+      if (Is64BitMode && Iw == 4) {
         Index = _Sbfe(OpSize::i64Bit, 32, 0, Index);
       }
-      Ref Addr = Base ? _AddShift(OpSize::i64Bit, Base, Index, ShiftType::LSL, Shift) :
-                 Shift ? _Lshl(OpSize::i64Bit, Index, Constant(Shift)) : Index;
+      Ref Addr = Base ? _AddShift(AddrOpSize, Base, Index, ShiftType::LSL, Shift) :
+                 Shift ? _Lshl(AddrOpSize, Index, Constant(Shift)) :
+                 (!Is64BitMode && Iw == 8) ? _Bfe(OpSize::i64Bit, 32, 0, Index) : Index;
       const size_t H = i / PerData;
       const uint8_t Lane = uint8_t(i % PerData);
       Ref Element = _FexcGatherLoad(ElementLoadSize, H ? Mask.High : Mask.Low, Addr, Lane);
