@@ -71,6 +71,16 @@ public:
     return &BlockInfo;
   }
 
+  struct SingleInstDecodeResult {
+    DecodedBlockStatus Status {};
+    FEXCore::X86Tables::DecodedInst Inst {};
+  };
+
+  // Decode one instruction from a bounded single-page offset range `[WindowLo, WindowHi)` (`WindowHi <= 4096`),
+  // indexing `PageBytes` directly by `uint32_t` offset so `PageBase = 0xffff_ffff_ffff_f000` never wraps.
+  SingleInstDecodeResult DecodeSinglePageOffset(bool Is64BitMode, const uint8_t* PageBytes, uint32_t WindowLo, uint32_t WindowHi,
+                                                uint32_t Offset, uint64_t PageBase);
+
   uint64_t DecodedMinAddress {};
   uint64_t DecodedMaxAddress {~0ULL};
 
@@ -156,6 +166,11 @@ private:
   bool ReadPastInput {}; // natemu: see DecodeInstruction
   bool TooLong {};       // natemu: see DecodeInstruction
   bool HitBadRelocation {};
+  bool SinglePageMode {};
+  const uint8_t* SinglePageBytes {};
+  uint32_t SinglePageLo {};
+  uint32_t SinglePageHi {};
+  uint32_t SinglePageOffset {};
 
   struct DecodeStream {
     // Original instruction stream RIP location.

@@ -137,6 +137,13 @@ uint8_t Decoder::ReadByte() {
 }
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+  if (SinglePageMode) {
+    const uint32_t Pos = SinglePageOffset + InstructionSize + Offset;
+    if (Pos < SinglePageLo || Pos >= SinglePageHi) {
+      return std::nullopt;
+    }
+    return SinglePageBytes[Pos];
+  }
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream) + InstructionSize + Offset;
   if (CheckRangeExecutable(ByteAddress, 1)) {
     const auto* Source = CTX->SyscallHandler->ResolveGuestCodePointer(ByteAddress, 1, reinterpret_cast<const uint8_t*>(reinterpret_cast<uint64_t>(InstStream.AdjustedInstStream) + InstructionSize + Offset));
@@ -163,7 +170,15 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     HitNonExecutableRange = true;
     ReadPastInput |= InstructionSize + Readable < MAX_INST_SIZE;
   };
-  if (CheckRangeExecutable(Address, Size)) {
+  if (SinglePageMode) {
+    const uint32_t Pos = SinglePageOffset + InstructionSize;
+    if (Pos >= SinglePageLo && uint64_t(Pos) + Size <= SinglePageHi) {
+      std::memcpy(&Res, SinglePageBytes + Pos, Size);
+    } else {
+      Unreadable();
+      Res = 0;
+    }
+  } else if (CheckRangeExecutable(Address, Size)) {
     const auto* Source = CTX->SyscallHandler->ResolveGuestCodePointer(Address, Size, reinterpret_cast<const uint8_t*>(reinterpret_cast<uint64_t>(InstStream.AdjustedInstStream) + InstructionSize));
     if (!Source) { Unreadable(); return {0, false}; }
     std::memcpy(&Res, Source, Size);
@@ -1442,6 +1457,40 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
     .InstStream = reinterpret_cast<const uint8_t*>(reinterpret_cast<uint64_t>(_InstStream) - EntryPoint + RIP),
     .AdjustedInstStream = reinterpret_cast<const uint8_t*>(reinterpret_cast<uint64_t>(_InstStream) - EntryPoint + RIP),
   };
+}
+
+Decoder::SingleInstDecodeResult Decoder::DecodeSinglePageOffset(bool Is64BitMode, const uint8_t* PageBytes, uint32_t WindowLo,
+                                                                uint32_t WindowHi, uint32_t Offset, uint64_t PageBase) {
+  SingleInstDecodeResult Out {};
+  if (!PageBytes || WindowLo > WindowHi || WindowHi > 4096 || Offset < WindowLo || Offset >= WindowHi) {
+    Out.Status = DecodedBlockStatus::NOEXEC_INST;
+    return Out;
+  }
+  DecodedBuffer = PoolObject.ReownOrClaimBuffer();
+  DecodedSize = 0;
+  std::memset(&DecodedBuffer[0], 0, sizeof(DecodedBuffer[0]));
+  SectionMinAddress = 0;
+  SectionMaxAddress = ~0ULL;
+  Relocations = nullptr;
+  BlockInfo.Is64BitMode = Is64BitMode;
+
+  SinglePageMode = true;
+  SinglePageBytes = PageBytes;
+  SinglePageLo = WindowLo;
+  SinglePageHi = WindowHi;
+  SinglePageOffset = Offset;
+  InstStream = {nullptr, nullptr};
+
+  Out.Status = DecodeInstruction(PageBase + Offset);
+  Out.Inst = *DecodeInst;
+
+  SinglePageMode = false;
+  SinglePageBytes = nullptr;
+  SinglePageLo = 0;
+  SinglePageHi = 0;
+  SinglePageOffset = 0;
+  DelayedDisownBuffer();
+  return Out;
 }
 
 bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst) {
