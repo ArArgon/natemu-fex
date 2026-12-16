@@ -955,20 +955,16 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
-  // natemu --push-run: which IR blocks may take the aligned registers their jumps carry (forward jumps only, no entry point).
-  // In Variant C region mode, disable cross-block alignment carry and clear FexcAlignedMask at every block start.
+  // natemu --push-run: which IR blocks may take the aligned registers their jumps carry (forward jumps only, no entry
+  // point, and in Variant C region mode no canonical RegionStop since preemption/resume starts with unknown alignment).
   FexcCarried.assign(IR->GetHeader()->BlockCount, {});
-  if (fexc_region) {
-    for (auto& C : FexcCarried) {
-      C.Bad = true;
-    }
-  } else if (fexc_slice1 && fexc_push_run) {
+  if (fexc_slice1 && fexc_push_run) {
     uint32_t Order = 0;
     fextl::vector<uint32_t> At(IR->GetHeader()->BlockCount, ~0u);
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) At[BlockHeader->C<IR::IROp_CodeBlock>()->ID] = Order++;
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
       const auto B = BlockHeader->C<IR::IROp_CodeBlock>();
-      if (B->EntryPoint) FexcCarried[B->ID].Bad = true;
+      if (B->EntryPoint || (fexc_region && FexcIsCanonicalStop(B->ID))) FexcCarried[B->ID].Bad = true;
       for (auto [Node, IROp] : IR->GetCode(BlockNode)) {
         const auto Mark = [&](IR::OrderedNodeWrapper T) {
           const auto Id = IR->GetOp<IR::IROp_CodeBlock>(T)->ID;
@@ -1107,7 +1103,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
     {   // natemu --push-run: what the jumps to this block carry (each one's set at its jump), else nothing
       const auto& C = FexcCarried[BlockIROp->ID];
-      FexcAlignedMask = fexc_region ? 0 : (!C.Bad && C.Seen ? C.Mask : 0);
+      FexcAlignedMask = !C.Bad && C.Seen ? C.Mask : 0;
     }
     if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
