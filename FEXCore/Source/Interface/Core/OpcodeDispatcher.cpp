@@ -515,11 +515,14 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
   // Push the return address.
   Push(GPRSize, ConstantPC);
 
-  if (TargetOffset != 0) {
+  if (TargetOffset != 0 || fexc_region) {
     // Store the RIP
     const uint64_t NextRIP = Op->PC + Op->InstSize;
 
     ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
+      if (fexc_region) {
+        return InvalidNode;
+      }
       auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
       if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
         return CallReturnJumpTarget->second.BlockEntry;
@@ -693,9 +696,13 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
   }
 
   FlushRegisterCache();
-  // natemu slice1: a jump back to the block's own entry exits like any other taken edge (no native backward branch).
-  auto TrueBlock = fexc_slice1 ? JumpTargets.end() : JumpTargets.find(Target);
-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
+  // natemu slice1: a jump back to the block's own entry exits like any other taken edge (no native backward branch);
+  // in Variant C region mode, edges in the frozen region edge table stay internal and external exits merge by target RIP.
+  const uint64_t Fallthrough = Op->PC + Op->InstSize;
+  auto TrueBlock = fexc_region ? (FexcRegionHasInternalEdge(Op->PC, Target, true) ? JumpTargets.find(Target) : JumpTargets.end())
+                               : (fexc_slice1 ? JumpTargets.end() : JumpTargets.find(Target));
+  auto FalseBlock = fexc_region ? (FexcRegionHasInternalEdge(Op->PC, Fallthrough, false) ? JumpTargets.find(Fallthrough) : JumpTargets.end())
+                                : JumpTargets.find(Fallthrough);
 
   auto CurrentBlock = GetCurrentBlock();
 
@@ -713,6 +720,8 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+    } else if (fexc_region) {
+      SetTrueJumpTarget(CondJump_, FexcGetOrCreateRegionExit(Target));
     } else {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
@@ -727,6 +736,8 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
     // Failure to take branch
     if (FalseBlock != JumpTargets.end()) {
       SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
+    } else if (fexc_region) {
+      SetFalseJumpTarget(CondJump_, FexcGetOrCreateRegionExit(Fallthrough));
     } else {
       // Make sure to start a new block after ending this one
       // Place it after this block for fallthrough optimization
@@ -753,9 +764,13 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
 
   Ref CondReg = LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
 
-  // natemu slice1: a jump back to the block's own entry exits like any other taken edge (no native backward branch).
-  auto TrueBlock = fexc_slice1 ? JumpTargets.end() : JumpTargets.find(Target);
-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
+  // natemu slice1: a jump back to the block's own entry exits like any other taken edge (no native backward branch);
+  // in Variant C region mode, edges in the frozen region edge table stay internal.
+  const uint64_t Fallthrough = Op->PC + Op->InstSize;
+  auto TrueBlock = fexc_region ? (FexcRegionHasInternalEdge(Op->PC, Target, true) ? JumpTargets.find(Target) : JumpTargets.end())
+                               : (fexc_slice1 ? JumpTargets.end() : JumpTargets.find(Target));
+  auto FalseBlock = fexc_region ? (FexcRegionHasInternalEdge(Op->PC, Fallthrough, false) ? JumpTargets.find(Fallthrough) : JumpTargets.end())
+                                : JumpTargets.find(Fallthrough);
 
   auto CurrentBlock = GetCurrentBlock();
 
@@ -765,6 +780,8 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+    } else if (fexc_region) {
+      SetTrueJumpTarget(CondJump_, FexcGetOrCreateRegionExit(Target));
     } else {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
@@ -779,6 +796,8 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
     // Failure to take branch
     if (FalseBlock != JumpTargets.end()) {
       SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
+    } else if (fexc_region) {
+      SetFalseJumpTarget(CondJump_, FexcGetOrCreateRegionExit(Fallthrough));
     } else {
       // Make sure to start a new block after ending this one
       // Place it after the current block for fallthrough behavior
@@ -832,9 +851,13 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
   }
 
   CalculateDeferredFlags();
-  // natemu slice1: a jump back to the block's own entry exits like any other taken edge (no native backward branch).
-  auto TrueBlock = fexc_slice1 ? JumpTargets.end() : JumpTargets.find(Target);
-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
+  // natemu slice1: a jump back to the block's own entry exits like any other taken edge (no native backward branch);
+  // in Variant C region mode, edges in the frozen region edge table stay internal.
+  const uint64_t Fallthrough = Op->PC + Op->InstSize;
+  auto TrueBlock = fexc_region ? (FexcRegionHasInternalEdge(Op->PC, Target, true) ? JumpTargets.find(Target) : JumpTargets.end())
+                               : (fexc_slice1 ? JumpTargets.end() : JumpTargets.find(Target));
+  auto FalseBlock = fexc_region ? (FexcRegionHasInternalEdge(Op->PC, Fallthrough, false) ? JumpTargets.find(Fallthrough) : JumpTargets.end())
+                                : JumpTargets.find(Fallthrough);
 
   {
     auto CondJump_ = CondJump(CondReg);
@@ -842,6 +865,8 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+    } else if (fexc_region) {
+      SetTrueJumpTarget(CondJump_, FexcGetOrCreateRegionExit(Target));
     } else {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
@@ -856,6 +881,8 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
     // Failure to take branch
     if (FalseBlock != JumpTargets.end()) {
       SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
+    } else if (fexc_region) {
+      SetFalseJumpTarget(CondJump_, FexcGetOrCreateRegionExit(Fallthrough));
     } else {
       // Make sure to start a new block after ending this one
       // Place after this block for fallthrough behavior
@@ -896,10 +923,12 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
 
   CalculateDeferredFlags();
   // This is just an unconditional relative literal jump
-  if (Multiblock) {
-    auto JumpBlock = JumpTargets.find(TargetRIP);
+  if (Multiblock || fexc_region) {
+    auto JumpBlock = (fexc_region && !FexcRegionHasInternalEdge(Op->PC, TargetRIP, true)) ? JumpTargets.end() : JumpTargets.find(TargetRIP);
     if (JumpBlock != JumpTargets.end()) {
       Jump(GetNewJumpBlock(TargetRIP));
+    } else if (fexc_region) {
+      Jump(FexcGetOrCreateRegionExit(TargetRIP));
     } else {
       // If the block isn't a jump target then we need to create an exit block
       auto Jump_ = Jump();
@@ -4259,8 +4288,18 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
 
 void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
   Ref PrevCodeBlock {};
+  const uint64_t GuestBase = FexcGuestBase(Entry);
+  fexc_region_stop_blocks.clear();
   for (auto& Target : *Blocks) {
-    auto CodeNode = CreateCodeNode(Target.IsEntryPoint, Target.Entry - Entry);
+    const uint32_t GuestOff = static_cast<uint32_t>(Target.Entry - GuestBase);
+    auto CodeNode = CreateCodeNode(Target.IsEntryPoint, GuestOff);
+    if (fexc_region) {
+      const uint32_t ID = CodeNode.first->ID;
+      if (fexc_region_stop_blocks.size() <= ID) {
+        fexc_region_stop_blocks.resize(ID + 1, 0);
+      }
+      fexc_region_stop_blocks[ID] = fexc_region_stop_guest_offs.count(GuestOff) ? 1 : 0;
+    }
 
     JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
 
@@ -4982,6 +5021,7 @@ void OpDispatchBuilder::ResetWorkingList() {
   IREmitter::ReownOrClaimBuffer();
 
   JumpTargets.clear();
+  FexcRegionExitBlocks.clear();
   BlockSetRIP = false;
   DecodeFailure = false;
   ShouldDump = false;

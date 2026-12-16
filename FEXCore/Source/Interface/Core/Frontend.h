@@ -81,6 +81,19 @@ public:
   SingleInstDecodeResult DecodeSinglePageOffset(bool Is64BitMode, const uint8_t* PageBytes, uint32_t WindowLo, uint32_t WindowHi,
                                                 uint32_t Offset, uint64_t PageBase);
 
+  struct RegionBlockDesc {
+    uint64_t Entry {};
+    uint64_t Size {};
+    uint32_t FirstInst {};
+    uint32_t NumInstructions {};
+    bool IsEntryPoint {};
+  };
+  // Populate `BlockInfo` from pre-decoded Variant C region blocks (reclaiming the pool buffer so `GenerateIR` can
+  // consume and disown it normally without running `DecodeLoop`).
+  void SetupDecodedRegion(uint64_t EntryPC, uint64_t MinAddr, uint64_t MaxAddr, bool Is64BitMode,
+                          const FEXCore::X86Tables::DecodedInst* Insts, size_t NumInsts,
+                          const RegionBlockDesc* Blocks, size_t NumBlocks);
+
   uint64_t DecodedMinAddress {};
   uint64_t DecodedMaxAddress {~0ULL};
 

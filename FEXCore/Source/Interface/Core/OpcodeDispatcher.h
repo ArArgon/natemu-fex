@@ -220,7 +220,7 @@ public:
     return _Thunk(ArgPtr, ThunkNameHash);
   }
 
-  bool FinishOp(uint64_t NextRIP, bool LastOp) {
+  bool FinishOp(uint64_t NextRIP, bool LastOp, uint64_t InstPC = 0) {
     // If we are switching to a new block and this current block has yet to set a RIP
     // Then we need to insert an unconditional jump from the current block to the one we are going to
     // This happens most frequently when an instruction jumps backwards to another location
@@ -232,9 +232,12 @@ public:
     //  cmp qword [rdi-8], 0
     //  jne .label
     if (LastOp && !BlockSetRIP) {
-      auto it = JumpTargets.find(NextRIP);
+      auto it = (fexc_region && !FexcRegionHasInternalEdge(InstPC, NextRIP, false)) ? JumpTargets.end() : JumpTargets.find(NextRIP);
       if (it == JumpTargets.end()) {
-
+        if (fexc_region) {
+          Jump(FexcGetOrCreateRegionExit(NextRIP));
+          return true;
+        }
         const auto GPRSize = GetGPROpSize();
         // If we don't have a jump target to a new block then we have to leave
         // Set the RIP to the next instruction and leave
@@ -248,6 +251,22 @@ public:
     BlockSetRIP = false;
 
     return false;
+  }
+
+  // Stage 2 Variant C: merge non-CALL external literal exits targeting the same RIP into one shared ExitFunction block.
+  Ref FexcGetOrCreateRegionExit(uint64_t TargetRIP) {
+    FlushRegisterCache();
+    auto [It, Inserted] = FexcRegionExitBlocks.try_emplace(TargetRIP, InvalidNode);
+    if (Inserted) {
+      auto SavedBlock = GetCurrentBlock();
+      auto ExitBlock = CreateNewCodeBlockAtEnd();
+      SetCurrentCodeBlock(ExitBlock);
+      StartNewBlock();
+      ExitFunction(_InlineEntrypointOffset(GetGPROpSize(), TargetRIP - Entry));
+      SetCurrentCodeBlock(SavedBlock);
+      It->second = ExitBlock;
+    }
+    return It->second;
   }
 
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
@@ -1385,6 +1404,7 @@ private:
   const bool CFInvertedABI {true};
 
   fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
+  fextl::map<uint64_t, Ref> FexcRegionExitBlocks;
   bool HandledLock {false};
   bool DecodeFailure {false};
   bool NeedsBlockEnd {false};

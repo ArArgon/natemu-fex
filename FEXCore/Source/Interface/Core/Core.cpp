@@ -549,7 +549,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   if (!HasCustomIR) {
     const auto* GuestCode = reinterpret_cast<const uint8_t*>(GuestRIP);
 
-    Thread->FrontendDecoder->DecodeLoop(GuestCode);
+    if (!fexc_region) {
+      Thread->FrontendDecoder->DecodeLoop(GuestCode);
+    }
 
     const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
     const auto& CodeBlocks = BlockInfo->Blocks;
@@ -618,7 +620,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           // natemu experiment (extended blocks): a cut inside a non-final decoded block: fexc compiles again with the unit
           // ending there (fexc_ext_stop), so this attempt's code is dropped.
           if (j + 1 < CodeBlocks.size() && fexc_ext_stop < 0) fexc_ext_stop = int(BlockInstructionsLength ? j : j - 1);
-          if (InstAddress == GuestRIP) {
+          if (InstAddress == GuestRIP || fexc_region) {
+            if (fexc_region) {
+              fexc_region_cut = true;
+              Thread->FrontendDecoder->DelayedDisownBuffer();
+            }
             Thread->OpDispatcher->DelayedDisownBuffer();
             return {std::nullopt, 0, 0, 0, 0};
           }
@@ -667,8 +673,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         Thread->OpDispatcher->FexcKeepAVXHigh = false;
 
         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
-          fexc_cf_inverted[InstAddress - GuestRIP] = Thread->OpDispatcher->FexcCFInverted();
-          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+          const uint64_t GuestBase = FexcGuestBase(GuestRIP);
+          fexc_cf_inverted[InstAddress - GuestBase] = Thread->OpDispatcher->FexcCFInverted();
+          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestBase);
         }
 
         if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
@@ -775,8 +782,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
                                    (Thread->OpDispatcher->NeedsBlockEnder() && i + 1 == InstsInBlock) || HadInvalidInst;
 
         // If we had a dispatch error then leave early
-        if (HadDispatchError && TotalInstructions == 0) {
-          // Couldn't handle any instruction in op dispatcher
+        if ((HadDispatchError && TotalInstructions == 0) || (fexc_region && (HadDispatchError || HadInvalidInst))) {
+          // Couldn't handle any instruction in op dispatcher (or region hit a dispatch/decode error)
+          if (fexc_region) {
+            fexc_region_cut = true;
+            Thread->FrontendDecoder->DelayedDisownBuffer();
+          }
           Thread->OpDispatcher->DelayedDisownBuffer();
           return {std::nullopt, 0, 0, 0, 0};
         }
@@ -790,7 +801,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         }
 
 
-        if (Thread->OpDispatcher->FinishOp(DecodedInfo->PC + DecodedInfo->InstSize, i + 1 == InstsInBlock)) {
+        if (Thread->OpDispatcher->FinishOp(DecodedInfo->PC + DecodedInfo->InstSize, i + 1 == InstsInBlock, InstAddress)) {
           if (i + 1 < InstsInBlock && j + 1 < CodeBlocks.size() && fexc_ext_stop < 0) fexc_ext_stop = int(j);   // natemu experiment
           break;
         }

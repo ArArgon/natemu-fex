@@ -1205,7 +1205,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
       if (fexc_slice1 && IROp->Op == OP_GUESTOPCODE) {
         IREmit->SetWriteCursorBefore(CodeNode);   // natemu slice1 (I6, I5c): the previous instruction's stack fault flags, its checks
         FexcEndInstruction();
-        FexcRip = HeaderOp->OriginalRIP + IROp->C<IROp_GuestOpcode>()->GuestEntryOffset;
+        FexcRip = FexcGuestBase(HeaderOp->OriginalRIP) + IROp->C<IROp_GuestOpcode>()->GuestEntryOffset;
         FexcOpcode = CodeNode;
         FexcBoundary(!fexc_x87_quiet.count(FexcRip), OpcodeFlags[CurrentIR.GetID(CodeNode).Value]);
         if (!GuessTried && fexc_x87.count(FexcRip)) {

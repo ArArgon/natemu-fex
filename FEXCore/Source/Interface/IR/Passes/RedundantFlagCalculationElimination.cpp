@@ -639,6 +639,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     --CodeLast;
   }
 
+  // Stage 2 Variant C (B6): pin FlagsRead = FLAG_ALL at every canonical RegionStop block so predecessors never drop
+  // live flags before entering a stop boundary, even if the header's first instruction overwrites all flags.
+  if (FexcIsCanonicalStop(BlockIROp->ID)) {
+    FlagsRead = FLAG_ALL;
+  }
+
   // For the purposes of global propagation, the content of our progress doesn't
   // matter -- only the difference in our final FlagsRead contributes to changes
   // in the predecessors.
@@ -651,6 +657,84 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
   // Mapping for flags inside this pass.
   const uint8_t PARTIAL = 0;
   const uint8_t FULL = 1;
+
+  auto EvalStorePF = [&](IROp_Header* IROp) -> bool {
+    auto Op = IROp->C<IR::IROp_StorePF>();
+    auto Generator = CurrentIR.GetOp<IR::IROp_Header>(Op->Value);
+    if (Generator->Op == OP_NZCVSELECT) {
+      auto C0 = CurrentIR.GetOp<IR::IROp_Header>(Generator->Args[0]);
+      auto C1 = CurrentIR.GetOp<IR::IROp_Header>(Generator->Args[1]);
+      if (C0->Op == C1->Op && C0->Op == OP_INLINECONSTANT) {
+        auto IC0 = CurrentIR.GetOp<IR::IROp_InlineConstant>(Generator->Args[0]);
+        auto IC1 = CurrentIR.GetOp<IR::IROp_InlineConstant>(Generator->Args[1]);
+        // We need the full 8 if the constant has upper bits set.
+        return ((IC0->Constant | IC1->Constant) & ~1) != 0;
+      }
+    }
+    return true;
+  };
+
+  if (fexc_region) {
+    // Stage 2 Variant C (B6): force Full = true at entry A and every canonical RegionStop block, and iterate
+    // forward dataflow to fixed point before rewriting OP_PARITY.
+    for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+      auto ID = BlockHeader->C<IROp_CodeBlock>()->ID;
+      CFG.Get(ID)->Flags = PARTIAL;
+    }
+
+    auto EntryFull = [&](const IROp_CodeBlock* BlockIROp) -> bool {
+      const auto ID = BlockIROp->ID;
+      const auto& Predecessors = CFG.Get(ID)->Predecessors;
+      if (Predecessors.empty() || BlockIROp->EntryPoint || FexcIsCanonicalStop(ID)) {
+        return true;
+      }
+      for (auto Pred : Predecessors) {
+        if (CFG.Get(Pred)->Flags == FULL) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+        auto BlockIROp = BlockHeader->C<IROp_CodeBlock>();
+        bool Full = EntryFull(BlockIROp);
+        for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
+          if (IROp->Op == OP_STOREPF) {
+            Full = EvalStorePF(IROp);
+          }
+        }
+        const uint8_t Next = Full ? FULL : PARTIAL;
+        if (CFG.Get(BlockIROp->ID)->Flags != Next) {
+          CFG.Get(BlockIROp->ID)->Flags = Next;
+          Changed = true;
+        }
+      }
+    }
+
+    for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+      auto BlockIROp = BlockHeader->C<IROp_CodeBlock>();
+      bool Full = EntryFull(BlockIROp);
+      for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
+        if (IROp->Op == OP_STOREPF) {
+          Full = EvalStorePF(IROp);
+        } else if (IROp->Op == OP_PARITY && !Full) {
+          auto Parity = IROp->C<IROp_Parity>();
+          Ref Value = CurrentIR.GetNode(Parity->Raw);
+          if (Parity->Invert) {
+            IREmit->SetWriteCursor(CodeNode);
+            Value = IREmit->_Xor(OpSize::i32Bit, Value, IREmit->_InlineConstant(1));
+          }
+          IREmit->ReplaceUsesWithAfter(CodeNode, Value, CurrentIR.at(CodeNode));
+          IREmit->Remove(CodeNode);
+        }
+      }
+    }
+    return;
+  }
 
   // Initialize conservatively: all blocks need full parity. This initialization
   // matters for proper handling of backedges.
@@ -676,22 +760,7 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
 
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
       if (IROp->Op == OP_STOREPF) {
-        auto Op = IROp->C<IR::IROp_StorePF>();
-        auto Generator = CurrentIR.GetOp<IR::IROp_Header>(Op->Value);
-
-        // Determine if we only write 0/1 to the parity flag.
-        Full = true;
-        if (Generator->Op == OP_NZCVSELECT) {
-          auto C0 = CurrentIR.GetOp<IR::IROp_Header>(Generator->Args[0]);
-          auto C1 = CurrentIR.GetOp<IR::IROp_Header>(Generator->Args[1]);
-          if (C0->Op == C1->Op && C0->Op == OP_INLINECONSTANT) {
-            auto IC0 = CurrentIR.GetOp<IR::IROp_InlineConstant>(Generator->Args[0]);
-            auto IC1 = CurrentIR.GetOp<IR::IROp_InlineConstant>(Generator->Args[1]);
-
-            // We need the full 8 if the constant has upper bits set.
-            Full = (IC0->Constant | IC1->Constant) & ~1;
-          }
-        }
+        Full = EvalStorePF(IROp);
       } else if (IROp->Op == OP_PARITY && !Full) {
         // Eliminate parity calculations if it's only 1-bit.
         auto Parity = IROp->C<IROp_Parity>();
@@ -798,9 +867,12 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     auto [ExitNode, ExitOp] = CodeLast();
     if (ExitOp->Op == IR::OP_CONDJUMP) {
       auto Op = ExitOp->CW<IR::IROp_CondJump>();
-      uint32_t FlagsOut = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+      const uint32_t TrueID = CurrentIR.GetOp<IR::IROp_CodeBlock>(Op->TrueBlock)->ID;
+      const uint32_t FalseID = CurrentIR.GetOp<IR::IROp_CodeBlock>(Op->FalseBlock)->ID;
+      uint32_t FlagsOut = CFG.Get(TrueID)->Flags | CFG.Get(FalseID)->Flags;
 
-      if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+      if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV &&
+          !FexcIsCanonicalStop(TrueID) && !FexcIsCanonicalStop(FalseID)) {
         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
       }
     }

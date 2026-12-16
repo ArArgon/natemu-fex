@@ -598,6 +598,9 @@ private:
   void FexcCarryJump(IR::OrderedNodeWrapper Target);
   uint32_t FexcAlignedMask {};   // natemu --push-run: the registers known 8-byte aligned here (shim/fexc_sites.inc FexcAlignedAfter)
   fextl::vector<size_t> FexcPendingFused;
+  // natemu Stage 2 Variant C: shared single `b .` (RELOC_DISPATCH_BRANCH) tail word for multi-RET/computed regions.
+  ARMEmitter::ForwardLabel FexcSharedDispatchLabel {};
+  bool FexcSharedDispatchUsed {};
   /**
    * @name Relocations
    * @{ */

@@ -46,7 +46,7 @@ DEF_OP(CASPair) {
     // ISA limitations. But by making them 64-bit, Firestorm can rename.
     mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
     mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
-    if (fexc_slice1 && fexc_lock_cas.count(Entry + FexcGuest)) {
+    if (fexc_slice1 && fexc_lock_cas.count(FexcGuestBase(Entry) + FexcGuest)) {
       // natemu: LOCK CMPXCHG8B/16B is a full barrier also when its comparison fails; a failing CASPAL writes nothing and
       // has only acquire semantics, so earlier accesses are ordered before its read by a barrier right before it.
       dmb(ARMEmitter::BarrierScope::ISH);
@@ -110,7 +110,7 @@ DEF_OP(CAS) {
 
   if (CTX->HostFeatures.SupportsAtomics) {
     // natemu: LOCK CMPXCHG likewise (a `dmb ish` right before the casal).
-    const bool FexcBarrier = fexc_slice1 && fexc_lock_cas.count(Entry + FexcGuest);
+    const bool FexcBarrier = fexc_slice1 && fexc_lock_cas.count(FexcGuestBase(Entry) + FexcGuest);
     if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
       if (FexcBarrier) dmb(ARMEmitter::BarrierScope::ISH);
       casal(SubEmitSize, Dst, Desired, MemSrc);

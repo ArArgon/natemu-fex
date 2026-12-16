@@ -946,6 +946,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   DebugData->FexcEntryPrologues.clear();
   FexcGuest = FexcInsnNative = 0; FexcCf = true; FexcNzcvWritten = FexcNzcvSaved = FexcStoreSeen = false; FexcLoadSite = -1; FexcPendingFused.clear();
   fexc_dispatch_exits.clear();
+  fexc_region_stops.clear();
+  FexcSharedDispatchLabel = {};
+  FexcSharedDispatchUsed = false;
   FexcStubs.clear(); FexcProbes.clear(); FexcPendingLink.clear(); FexcTargetsDone = 0; FexcKeepList.clear();
   DebugData->GuestOpcodes.clear(); DebugData->Subblocks.clear();   // natemu: per attempt (a far-branch restart re-emits them)
   JumpTargets.clear();
@@ -953,8 +956,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   PendingJumpThunks.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   // natemu --push-run: which IR blocks may take the aligned registers their jumps carry (forward jumps only, no entry point).
+  // In Variant C region mode, disable cross-block alignment carry and clear FexcAlignedMask at every block start.
   FexcCarried.assign(IR->GetHeader()->BlockCount, {});
-  if (fexc_slice1 && fexc_push_run) {
+  if (fexc_region) {
+    for (auto& C : FexcCarried) {
+      C.Bad = true;
+    }
+  } else if (fexc_slice1 && fexc_push_run) {
     uint32_t Order = 0;
     fextl::vector<uint32_t> At(IR->GetHeader()->BlockCount, ~0u);
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) At[BlockHeader->C<IR::IROp_CodeBlock>()->ID] = Order++;
@@ -1049,8 +1057,16 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
         PendingTargetLabel = nullptr;
       }
 
+      // Stage 2 Variant C: ensure no previously recorded canonical stop shares a word with the next block.
+      if (fexc_region && !fexc_region_stops.empty()) {
+        const uint32_t CurOff = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+        if (fexc_region_stops.back().native_offset == CurOff) {
+          nop();
+        }
+      }
+
       if (BlockIROp->EntryPoint) {
-        uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
+        uint64_t BlockStartRIP = FexcGuestBase(Entry) + BlockIROp->GuestEntryOffset;
 
         const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
         if (PendingTargetLabel) {
@@ -1068,7 +1084,14 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
         DebugData->FexcEntryPrologues.push_back({BlockIROp->GuestEntryOffset, uint64_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin)});
-        if (fexc_slice1) FexcHoistEmit();   // natemu: after the prologue record, so the constants are body words
+        if (fexc_slice1) {
+          // Dynamic private `A` header (B7 & L4): only emit the public `+4 NOP` before `FexcHoistEmit()`
+          // when `A` has an incoming internal edge (`A` is a canonical RegionStop); otherwise omit it.
+          if (fexc_region && FexcIsCanonicalStop(BlockIROp->ID)) {
+            nop();
+          }
+          FexcHoistEmit();   // natemu: after the prologue record, so the constants are body words
+        }
       }
 
       if (PendingCallReturnTargetLabel) {
@@ -1079,11 +1102,90 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       PendingTargetLabel = nullptr;
 
       BindOrRestart(Target);
+
+      if (fexc_region && FexcIsCanonicalStop(BlockIROp->ID)) {
+        const uint32_t StopOff = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+        const uint32_t GuestOff = BlockIROp->GuestEntryOffset;
+        const uint64_t Rip = FexcGuestBase(Entry) + GuestOff;
+        auto NeedsNop = [&]() -> bool {
+          if (StopOff <= 4) return true;
+          if (fexc_pre_nzcv.count(GuestOff) || fexc_align16.count(Rip) || fexc_align32.count(Rip) ||
+              fexc_fp_quiet.count(Rip) || fexc_simd_checked.count(Rip) || fexc_simd_de_masked.count(Rip) ||
+              fexc_round_inexact.count(Rip)) {
+            return true;
+          }
+          for (auto [CN, Op] : IR->GetCode(BlockNode)) {
+            switch (Op->Op) {
+            case IR::OP_BEGINBLOCK:
+            case IR::OP_GUESTOPCODE:
+            case IR::OP_INLINECONSTANT:
+            case IR::OP_INLINEENTRYPOINTOFFSET:
+            case IR::OP_LOADREGISTER:
+            case IR::OP_STOREREGISTER:
+            case IR::OP_INVALIDATEFLAGS:
+              continue;
+            case IR::OP_ADD:
+            case IR::OP_SUB:
+            case IR::OP_AND:
+            case IR::OP_OR:
+            case IR::OP_XOR:
+            case IR::OP_LSHL:
+            case IR::OP_LSHR:
+            case IR::OP_ASHR:
+            case IR::OP_ROR:
+            case IR::OP_MUL:
+            case IR::OP_UMUL:
+            case IR::OP_ADDWITHFLAGS:
+            case IR::OP_SUBWITHFLAGS:
+            case IR::OP_ANDWITHFLAGS:
+            case IR::OP_ADDNZCV:
+            case IR::OP_SUBNZCV:
+            case IR::OP_TESTNZ:
+            case IR::OP_TESTZ:
+            case IR::OP_BFE:
+            case IR::OP_BFI:
+            case IR::OP_SBFE:
+            case IR::OP_POPCOUNT:
+            case IR::OP_SELECT:
+            case IR::OP_NZCVSELECT:
+            case IR::OP_NZCVSELECTINCREMENT:
+            case IR::OP_NEG:
+            case IR::OP_CARRYINVERT:
+            case IR::OP_CONSTANT:
+            case IR::OP_LOADMEM:
+            case IR::OP_LOADMEMTSO:
+            case IR::OP_LOADCONTEXT:
+            case IR::OP_LOADCONTEXTINDEXED:
+              return fexc_target_check.count(IR->GetID(CN).Value) != 0;
+            case IR::OP_VFADD:
+            case IR::OP_VFSUB:
+            case IR::OP_VFMUL:
+            case IR::OP_VFDIV:
+            case IR::OP_VFSQRT:
+            case IR::OP_VADD:
+            case IR::OP_VSUB:
+            case IR::OP_VAND:
+            case IR::OP_VOR:
+            case IR::OP_VXOR:
+            case IR::OP_VMOV:
+              return fexc_no_afp || fexc_target_check.count(IR->GetID(CN).Value) != 0;
+            default:
+              return true;
+            }
+          }
+          return true;
+        };
+        if (NeedsNop()) {
+          DebugData->GuestOpcodes.push_back({GuestOff, StopOff});
+          nop();
+        }
+        fexc_region_stops.push_back({StopOff, GuestOff});
+      }
     }
 
     {   // natemu --push-run: what the jumps to this block carry (each one's set at its jump), else nothing
       const auto& C = FexcCarried[BlockIROp->ID];
-      FexcAlignedMask = !C.Bad && C.Seen ? C.Mask : 0;
+      FexcAlignedMask = fexc_region ? 0 : (!C.Bad && C.Seen ? C.Mask : 0);
     }
     if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
@@ -1115,8 +1217,19 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     b_OrRestart(PendingTargetLabel);
   }
   PendingTargetLabel = nullptr;
-  FexcEnsureRoom(FexcStubs.size() * 64 + PendingJumpThunks.size() * 64 + DebugData->GuestOpcodes.size() * 20);
+  if (fexc_region && !fexc_region_stops.empty()) {
+    const uint32_t CurOff = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+    if (fexc_region_stops.back().native_offset == CurOff) {
+      nop();
+    }
+  }
+  FexcEnsureRoom(FexcStubs.size() * 64 + PendingJumpThunks.size() * 64 + DebugData->GuestOpcodes.size() * 20 + 64);
   if (fexc_slice1) FexcEmitStubs();
+  if (fexc_slice1 && fexc_region && FexcSharedDispatchUsed) {
+    BindOrRestart(&FexcSharedDispatchLabel);
+    fexc_dispatch_exits.push_back(uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin));
+    dc32(0x14000000);
+  }
 
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {

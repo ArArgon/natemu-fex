@@ -1493,6 +1493,44 @@ Decoder::SingleInstDecodeResult Decoder::DecodeSinglePageOffset(bool Is64BitMode
   return Out;
 }
 
+void Decoder::SetupDecodedRegion(uint64_t EntryPC, uint64_t MinAddr, uint64_t MaxAddr, bool Is64BitMode,
+                                 const FEXCore::X86Tables::DecodedInst* Insts, size_t NumInsts,
+                                 const RegionBlockDesc* Blocks, size_t NumBlocks) {
+  BlockInfo.TotalInstructionCount = NumInsts;
+  BlockInfo.Blocks.clear();
+  VisitedBlocks.clear();
+  Paused = false;
+  BlockResume = -1;
+  DecodedSize = NumInsts;
+  DecodedBuffer = PoolObject.ReownOrClaimBuffer();
+  LOGMAN_THROW_A_FMT(NumInsts <= DefaultDecodedBufferSize, "region instruction count exceeds decode buffer");
+  if (NumInsts > 0) {
+    std::memcpy(DecodedBuffer, Insts, NumInsts * sizeof(FEXCore::X86Tables::DecodedInst));
+  }
+  BlockInfo.Is64BitMode = Is64BitMode;
+  EntryPoint = EntryPC;
+  BlockInfo.EntryPoints = {EntryPC};
+  TotalInstructions = NumInsts;
+  SectionMinAddress = 0;
+  SectionMaxAddress = ~0ULL;
+  Relocations = nullptr;
+  DecodedMinAddress = MinAddr;
+  DecodedMaxAddress = MaxAddr;
+  CurrentCodePage = EntryPC & FEXCore::Utils::FEX_PAGE_MASK;
+  BlockInfo.CodePages = {CurrentCodePage};
+  BlockInfo.Blocks.reserve(NumBlocks);
+  for (size_t i = 0; i < NumBlocks; ++i) {
+    DecodedBlocks B {};
+    B.Entry = Blocks[i].Entry;
+    B.Size = Blocks[i].Size;
+    B.NumInstructions = Blocks[i].NumInstructions;
+    B.DecodedInstructions = DecodedBuffer + Blocks[i].FirstInst;
+    B.BlockStatus = DecodedBlockStatus::SUCCESS;
+    B.IsEntryPoint = Blocks[i].IsEntryPoint;
+    BlockInfo.Blocks.push_back(std::move(B));
+  }
+}
+
 bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst) {
   SetupDecodeInstructionsAtEntry(&Thread, PC, MaxInst);
   DecodeLoop(InstStream);
