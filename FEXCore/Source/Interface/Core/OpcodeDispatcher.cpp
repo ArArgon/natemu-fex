@@ -519,16 +519,20 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
     // Store the RIP
     const uint64_t NextRIP = Op->PC + Op->InstSize;
 
-    ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
-      if (fexc_region) {
+    if (fexc_region && fexc_region_limit_links && !fexc_region_link_calls.count(Op->PC)) {
+      ExitFunction(_InlineConstant(NextRIP + TargetOffset), BranchHint::Call, ConstantPC, InvalidNode);
+    } else {
+      ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
+        if (fexc_region) {
+          return InvalidNode;
+        }
+        auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+        if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
+          return CallReturnJumpTarget->second.BlockEntry;
+        }
         return InvalidNode;
-      }
-      auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
-      if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
-        return CallReturnJumpTarget->second.BlockEntry;
-      }
-      return InvalidNode;
-    }());
+      }());
+    }
   } else {
     NeedsBlockEnd = true;
   }

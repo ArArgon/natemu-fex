@@ -69,9 +69,14 @@ DEF_OP(ExitFunction) {
       InsertGuestRIPMove(TMP1, NewRIP);
       svc(FEXC_SVC_LINK);
     } else if (IsInlineConstant(Op->NewRIP, &NewRIP)) {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, NewRIP, FEXCore::CPU::Arm64Emitter::PadType::AUTOPAD);
-      mov(ARMEmitter::Size::i64Bit, TMP1, TMP2);
-      FexcDispatchExit();
+      if (fexc_region) {
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, NewRIP, FEXCore::CPU::Arm64Emitter::PadType::NOPAD);
+        FexcDispatchExit();
+      } else {
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, NewRIP, FEXCore::CPU::Arm64Emitter::PadType::AUTOPAD);
+        mov(ARMEmitter::Size::i64Bit, TMP1, TMP2);
+        FexcDispatchExit();
+      }
     } else {
       const auto RipReg = GetReg(Op->NewRIP);
       if (RipReg.Idx() != TMP1.Idx()) {

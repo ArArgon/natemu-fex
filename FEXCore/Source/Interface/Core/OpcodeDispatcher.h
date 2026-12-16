@@ -254,6 +254,8 @@ public:
   }
 
   // Stage 2 Variant C: merge non-CALL external literal exits targeting the same RIP into one shared ExitFunction block.
+  // When `fexc_region_limit_links` is active (>4 external literal exits), only targets in `fexc_region_link_targets`
+  // consume an `svc #LINK` slot; cold targets exit via `_InlineConstant` -> `FexcSharedDispatchLabel` (0 relocs).
   Ref FexcGetOrCreateRegionExit(uint64_t TargetRIP) {
     FlushRegisterCache();
     auto [It, Inserted] = FexcRegionExitBlocks.try_emplace(TargetRIP, InvalidNode);
@@ -262,7 +264,11 @@ public:
       auto ExitBlock = CreateNewCodeBlockAtEnd();
       SetCurrentCodeBlock(ExitBlock);
       StartNewBlock();
-      ExitFunction(_InlineEntrypointOffset(GetGPROpSize(), TargetRIP - Entry));
+      if (!fexc_region_limit_links || fexc_region_link_targets.count(TargetRIP)) {
+        ExitFunction(_InlineEntrypointOffset(GetGPROpSize(), TargetRIP - Entry));
+      } else {
+        ExitFunction(_InlineConstant(TargetRIP));
+      }
       SetCurrentCodeBlock(SavedBlock);
       It->second = ExitBlock;
     }
