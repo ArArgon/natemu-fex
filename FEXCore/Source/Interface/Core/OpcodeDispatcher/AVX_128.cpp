@@ -1639,6 +1639,42 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
     return MakeSegmentAddress(Op, Data, GetGPROpSize());
   };
 
+  // natemu slice1: inline VMASKMOVPS/PD and VPMASKMOVD/Q under --bulk (no 0x67, no segment overrides, no --no-inline-maskmov).
+  // Loads emit per-element FexcMaskLoad sites and clear masked-off lanes after the last load (preserving dst == mask precision).
+  // Stores emit one self-contained FexcMaskStore op with an all-zero-mask exit and a single-branch watchpoint + 4 KiB page-cross
+  // preflight before any store executes (preserving all-or-nothing fault/MMIO/watchpoint/SMC atomicity).
+  if (fexc_slice1) {
+    const bool Inline = !(Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) &&
+                        !(Op->Flags & X86Tables::DecodeFlags::FLAG_SEGMENTS) && !fexc_no_inline_maskmov && fexc_bulk;
+    LOGMAN_THROW_A_FMT(Inline, "natemu: a masked move outside the inline conditions reached the dispatcher (the allowlist cuts it)");
+    if (IsStore) {
+      auto Address = MakeAddress(Op->Dest);
+      auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !Is128Bit);
+      _FexcMaskStore(DstSize, ElementSize, Mask.Low, Is128Bit ? Invalid() : Mask.High, Data.Low,
+                     Is128Bit ? Invalid() : Data.High, Address);
+    } else {
+      auto Address = MakeAddress(DataOp);
+      const size_t Ew = IR::OpSizeToSize(ElementSize);
+      const size_t N = IR::OpSizeToSize(DstSize) / Ew, PerData = 16 / Ew;
+      Ref Loaded[2] {};
+      for (size_t i = 0; i < N; ++i) {
+        const size_t H = i / PerData;
+        const uint8_t Lane = uint8_t(i % PerData);
+        Ref Element = _FexcMaskLoad(OpSize::i128Bit, ElementSize, H ? Mask.High : Mask.Low, Address, Lane, uint8_t(i * Ew));
+        Loaded[H] = Lane == 0 ? Element : _VInsElement(OpSize::i128Bit, ElementSize, Lane, 0, Loaded[H], Element);
+      }
+      auto ClearMaskedOff = [&](Ref Got, Ref MaskHalf) {
+        return _VAnd(OpSize::i128Bit, Got,
+                     _VSShrI(OpSize::i128Bit, ElementSize, MaskHalf, uint8_t(Ew * 8 - 1)));
+      };
+      RefPair Result {};
+      Result.Low = ClearMaskedOff(Loaded[0], Mask.Low);
+      Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : ClearMaskedOff(Loaded[1], Mask.High);
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+    }
+    return;
+  }
+
   if (IsStore) {
     auto Address = MakeAddress(Op->Dest);
 
@@ -1663,7 +1699,8 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
 }
 
 void OpDispatchBuilder::AVX128_VPMASKMOV(OpcodeArgs, bool IsStore) {
-  AVX128_VMASKMOVImpl(Op, OpSizeFromSrc(Op), OpSizeFromDst(Op), IsStore, Op->Src[0], Op->Src[1]);
+  const auto ElementSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
+  AVX128_VMASKMOVImpl(Op, ElementSize, OpSizeFromDst(Op), IsStore, Op->Src[0], Op->Src[1]);
 }
 
 void OpDispatchBuilder::AVX128_VMASKMOV(OpcodeArgs, IR::OpSize ElementSize, bool IsStore) {

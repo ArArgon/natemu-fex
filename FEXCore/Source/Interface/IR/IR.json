@@ -3011,6 +3011,28 @@
         "DestSize": "Size",
         "HasSideEffects": true
       },
+      "FPR = FexcMaskLoad OpSize:#Size, OpSize:#ElementSize, FPR:$Mask, GPR:$Addr, u8:$Lane, u8:$Offset": {
+        "Desc": ["natemu slice1: one element of an inline VMASKMOVPS/PD or VPMASKMOVD/Q load inside generated code:",
+                 "when the sign bit of element $Lane ($ElementSize bytes, 4 or 8) of $Mask is set, loads $ElementSize bytes",
+                 "from [$Addr + $Offset] into lane 0 of the result, else makes no memory access (result undefined until the",
+                 "dispatcher's mask clears masked-off lanes). The load is the op's only access, a site; nothing of the",
+                 "masked load is written to the destination before its last element's load. Its JIT form is natemu's (fexc_sites.inc)"
+                ],
+        "DestSize": "Size",
+        "ElementSize": "ElementSize",
+        "HasSideEffects": true
+      },
+      "FexcMaskStore OpSize:#Size, OpSize:#ElementSize, FPR:$MaskLo, FPR:$MaskHi, FPR:$DataLo, FPR:$DataHi, GPR:$Addr": {
+        "Desc": ["natemu slice1: inline VMASKMOVPS/PD or VPMASKMOVD/Q store inside generated code ($Size 16 or 32 bytes,",
+                 "$ElementSize 4 or 8 bytes; $MaskHi/$DataHi Invalid() when 16 bytes): exits with zero memory accesses when",
+                 "all mask sign bits are clear; branches to a MASKMOV stub (brk #17) before any store if WATCH_ARMED != 0",
+                 "or [$Addr .. $Addr + $Size) crosses a 4 KiB page boundary; else conditionally stores each active lane.",
+                 "Its JIT form is natemu's (fexc_sites.inc)"
+                ],
+        "DestSize": "Size",
+        "ElementSize": "ElementSize",
+        "HasSideEffects": true
+      },
       "GPR = FexcSegmentBase GPR:$Offset, u8:$Segment": {
         "Desc": ["natemu (M2 checkpoint C): the base of the limited FS (4) or GS (5) of 32-bit user code, after the check of the",
                  "instruction's whole operand at $Offset against the vCPU's read-only record; the resident's stub decides what the",
