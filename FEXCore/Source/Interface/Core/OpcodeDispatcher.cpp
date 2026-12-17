@@ -5162,7 +5162,15 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
     ? std::max(OpSize::i32Bit, Size)
     : RoundedSize;
   uint64_t Mask = Size == OpSize::i64Bit ? ~0ull : ((1ull << IR::OpSizeAsBits(Size)) - 1);
-  if (IsConst && Const == Mask && !DestIsLockedMem(Op) && EffectiveALUIROp == IR::IROps::OP_XOR && Size >= OpSize::i32Bit) {
+  if (EffectiveALUIROp == FEXCore::IR::IROps::OP_ADD) {
+    if (UnlockedMemRMW) {
+      Result = Add(OpSize, Dest, Src);
+    }
+  } else if (EffectiveALUIROp == FEXCore::IR::IROps::OP_SUB) {
+    if (UnlockedMemRMW) {
+      Result = Sub(OpSize, Dest, Src);
+    }
+  } else if (IsConst && Const == Mask && !DestIsLockedMem(Op) && EffectiveALUIROp == IR::IROps::OP_XOR && Size >= OpSize::i32Bit) {
     Result = _Not(OpSize, Dest);
   } else if (IsConst && Const == Mask && !DestIsLockedMem(Op) && EffectiveALUIROp == IR::IROps::OP_AND) {
     Result = Dest;
