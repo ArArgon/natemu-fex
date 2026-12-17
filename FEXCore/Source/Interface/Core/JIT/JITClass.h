@@ -75,6 +75,7 @@ private:
       Incoming = 0,
       EnableFarARM64Jumps = 1,
       NeedsLargerJITSpace = 2,
+      AlignRestart = 3,
     };
   };
 
@@ -595,6 +596,9 @@ private:
   // that is an entry point or the target of a jump from itself or a later block (emitted after its start) gets none.
   struct FexcCarry { uint32_t Mask = ~0u; bool Seen = false, Bad = false; };
   fextl::vector<FexcCarry> FexcCarried;
+  fextl::vector<uint32_t> FexcAlignSeed, FexcAlignIn;
+  fextl::vector<uint8_t> FexcAlignEmitted;
+  bool FexcAlignRestart {};
   void FexcCarryJump(IR::OrderedNodeWrapper Target);
   uint32_t FexcAlignedMask {};   // natemu --push-run: the registers known 8-byte aligned here (shim/fexc_sites.inc FexcAlignedAfter)
   fextl::vector<size_t> FexcPendingFused;

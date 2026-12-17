@@ -918,11 +918,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   this->IR = IR;
   RequiresFarARM64Jumps = false;
   SSANodeMultiplier = 24;
+  FexcAlignSeed.assign(IR->GetHeader()->BlockCount, ~0u & ~3u & ~(1u << 31));
 
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
   switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
   case RestartOptions::Control::Incoming:
+  case RestartOptions::Control::AlignRestart:
     // Nothing
     break;
   case RestartOptions::Control::EnableFarARM64Jumps: RequiresFarARM64Jumps = true; break;
@@ -955,23 +957,29 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
-  // natemu --push-run: which IR blocks may take the aligned registers their jumps carry (forward jumps only, no entry
-  // point, and in Variant C region mode no canonical RegionStop since preemption/resume starts with unknown alignment).
+  // natemu --push-run: fixed-point carried alignment masks across blocks. Entry points always start with 0.
+  // In Variant C region mode, non-entry RegionStops are preemption exits in `tail` (never direct entry points) and
+  // backedges are solved by monotone seed refinement (`FexcAlignSeed` + `AlignRestart`) over the <=16-block CFG.
   FexcCarried.assign(IR->GetHeader()->BlockCount, {});
+  FexcAlignIn.assign(IR->GetHeader()->BlockCount, 0);
+  FexcAlignEmitted.assign(IR->GetHeader()->BlockCount, 0);
+  FexcAlignRestart = false;
   if (fexc_slice1 && fexc_push_run) {
     uint32_t Order = 0;
     fextl::vector<uint32_t> At(IR->GetHeader()->BlockCount, ~0u);
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) At[BlockHeader->C<IR::IROp_CodeBlock>()->ID] = Order++;
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
       const auto B = BlockHeader->C<IR::IROp_CodeBlock>();
-      if (B->EntryPoint || (fexc_region && FexcIsCanonicalStop(B->ID))) FexcCarried[B->ID].Bad = true;
-      for (auto [Node, IROp] : IR->GetCode(BlockNode)) {
-        const auto Mark = [&](IR::OrderedNodeWrapper T) {
-          const auto Id = IR->GetOp<IR::IROp_CodeBlock>(T)->ID;
-          if (At[Id] <= At[B->ID]) FexcCarried[Id].Bad = true;
-        };
-        if (IROp->Op == IR::OP_JUMP) Mark(IROp->C<IR::IROp_Jump>()->TargetBlock);
-        if (IROp->Op == IR::OP_CONDJUMP) { Mark(IROp->C<IR::IROp_CondJump>()->TrueBlock); Mark(IROp->C<IR::IROp_CondJump>()->FalseBlock); }
+      if (B->EntryPoint) FexcCarried[B->ID].Bad = true;
+      if (!fexc_region) {
+        for (auto [Node, IROp] : IR->GetCode(BlockNode)) {
+          const auto Mark = [&](IR::OrderedNodeWrapper T) {
+            const auto Id = IR->GetOp<IR::IROp_CodeBlock>(T)->ID;
+            if (At[Id] <= At[B->ID]) FexcCarried[Id].Bad = true;
+          };
+          if (IROp->Op == IR::OP_JUMP) Mark(IROp->C<IR::IROp_Jump>()->TargetBlock);
+          if (IROp->Op == IR::OP_CONDJUMP) { Mark(IROp->C<IR::IROp_CondJump>()->TrueBlock); Mark(IROp->C<IR::IROp_CondJump>()->FalseBlock); }
+        }
       }
     }
   }
@@ -1101,9 +1109,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       }
     }
 
-    {   // natemu --push-run: what the jumps to this block carry (each one's set at its jump), else nothing
-      const auto& C = FexcCarried[BlockIROp->ID];
-      FexcAlignedMask = !C.Bad && C.Seen ? C.Mask : 0;
+    {   // natemu --push-run: what the jumps to this block carry intersected with its fixed-point seed, else nothing
+      const auto ID = BlockIROp->ID;
+      const auto& C = FexcCarried[ID];
+      FexcAlignedMask = !C.Bad && C.Seen ? (C.Mask & FexcAlignSeed[ID]) : 0;
+      FexcAlignIn[ID] = FexcAlignedMask;
+      FexcAlignEmitted[ID] = 1;
     }
     if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
@@ -1125,6 +1136,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
+  }
+
+  if (fexc_slice1 && fexc_push_run && FexcAlignRestart) {
+    FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::AlignRestart));
   }
 
   // Make sure last branch is generated. It certainly can't be eliminated here.

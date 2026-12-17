@@ -3270,9 +3270,19 @@ void OpDispatchBuilder::INCOp(OpcodeArgs) {
 
   CalculateDeferredFlags();
 
+  // natemu slice1: for unlocked memory INC, compute without flags and store BEFORE setting flags so a
+  // faulting store leaves incoming NZCV intact without emitting `mrs x25, nzcv`.
+  const bool UnlockedMemRMW = fexc_slice1 && !IsLocked && !Op->Dest.IsGPR();
+  if (UnlockedMemRMW) {
+    Result = Add(std::max(OpSize::i32Bit, OpSizeFromSrc(Op)), Dest, 1);
+    StoreResultGPR(Op, Result);
+  }
+
   if (Size < 32 && CTX->HostFeatures.SupportsFlagM) {
     // Addition producing upper garbage
-    Result = Add(OpSize::i32Bit, Dest, 1);
+    if (!UnlockedMemRMW) {
+      Result = Add(OpSize::i32Bit, Dest, 1);
+    }
     CalculatePF(Result);
     CalculateAF(Dest, Constant(1));
 
@@ -3284,10 +3294,13 @@ void OpDispatchBuilder::INCOp(OpcodeArgs) {
     // getting a negative. So compare the sign bits to calculate V.
     _RmifNZCV(_Andn(OpSize::i32Bit, Result, Dest), Size - 1, 1);
   } else {
-    Result = CalculateFlags_ADD(OpSizeFromSrc(Op), Dest, Constant(1), false);
+    Ref FlagRes = CalculateFlags_ADD(OpSizeFromSrc(Op), Dest, Constant(1), false);
+    if (!UnlockedMemRMW) {
+      Result = FlagRes;
+    }
   }
 
-  if (!IsLocked) {
+  if (!IsLocked && !UnlockedMemRMW) {
     StoreResultGPR(Op, Result);
   }
 }
@@ -3311,9 +3324,19 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
 
   CalculateDeferredFlags();
 
+  // natemu slice1: for unlocked memory DEC, compute without flags and store BEFORE setting flags so a
+  // faulting store leaves incoming NZCV intact without emitting `mrs x25, nzcv`.
+  const bool UnlockedMemRMW = fexc_slice1 && !IsLocked && !Op->Dest.IsGPR();
+  if (UnlockedMemRMW) {
+    Result = Sub(std::max(OpSize::i32Bit, OpSizeFromSrc(Op)), Dest, 1);
+    StoreResultGPR(Op, Result);
+  }
+
   if (Size < 32 && CTX->HostFeatures.SupportsFlagM) {
     // Subtraction producing upper garbage
-    Result = Sub(OpSize::i32Bit, Dest, 1);
+    if (!UnlockedMemRMW) {
+      Result = Sub(OpSize::i32Bit, Dest, 1);
+    }
     CalculatePF(Result);
     CalculateAF(Dest, Constant(1));
 
@@ -3325,10 +3348,13 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
     // getting a positive. So compare the sign bits to calculate V.
     _RmifNZCV(_Andn(OpSize::i32Bit, Dest, Result), Size - 1, 1);
   } else {
-    Result = CalculateFlags_SUB(OpSizeFromSrc(Op), Dest, Constant(1), false);
+    Ref FlagRes = CalculateFlags_SUB(OpSizeFromSrc(Op), Dest, Constant(1), false);
+    if (!UnlockedMemRMW) {
+      Result = FlagRes;
+    }
   }
 
-  if (!IsLocked) {
+  if (!IsLocked && !UnlockedMemRMW) {
     StoreResultGPR(Op, Result);
   }
 }
@@ -5121,21 +5147,41 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
     Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   }
 
-  const auto OpSize = RoundedSize;
+  // natemu slice1: for unlocked memory ALU RMWs (add/sub/and/or/xor [mem], r/imm), compute without flags
+  // and store BEFORE setting flags so a faulting store leaves incoming NZCV intact without `mrs x25, nzcv`.
+  const bool UnlockedMemRMW = fexc_slice1 && !DestRAX && !DestIsLockedMem(Op) && !Op->Dest.IsGPR();
+  const auto EffectiveALUIROp = (UnlockedMemRMW && ALUIROp == FEXCore::IR::IROps::OP_ANDWITHFLAGS)
+    ? FEXCore::IR::IROps::OP_AND
+    : ALUIROp;
+  const auto OpSize = (UnlockedMemRMW && ALUIROp == FEXCore::IR::IROps::OP_ANDWITHFLAGS)
+    ? std::max(OpSize::i32Bit, Size)
+    : RoundedSize;
   uint64_t Mask = Size == OpSize::i64Bit ? ~0ull : ((1ull << IR::OpSizeAsBits(Size)) - 1);
-  if (IsConst && Const == Mask && !DestIsLockedMem(Op) && ALUIROp == IR::IROps::OP_XOR && Size >= OpSize::i32Bit) {
+  if (IsConst && Const == Mask && !DestIsLockedMem(Op) && EffectiveALUIROp == IR::IROps::OP_XOR && Size >= OpSize::i32Bit) {
     Result = _Not(OpSize, Dest);
-  } else if (IsConst && Const == Mask && !DestIsLockedMem(Op) && ALUIROp == IR::IROps::OP_AND) {
+  } else if (IsConst && Const == Mask && !DestIsLockedMem(Op) && EffectiveALUIROp == IR::IROps::OP_AND) {
     Result = Dest;
   } else {
-    DeriveOp(ALUOp, ALUIROp, _AndWithFlags(OpSize, Dest, Src));
+    DeriveOp(ALUOp, EffectiveALUIROp, _AndWithFlags(OpSize, Dest, Src));
     Result = ALUOp;
   }
 
+  if (UnlockedMemRMW) {
+    StoreResultGPR_WithOpSize(Op, Op->Dest, Result, ResultSize, OpSize::iInvalid, MemoryAccessType::DEFAULT);
+  }
+
   // Flags set
-  switch (ALUIROp) {
-  case FEXCore::IR::IROps::OP_ADD: Result = CalculateFlags_ADD(Size, Dest, Src); break;
-  case FEXCore::IR::IROps::OP_SUB: Result = CalculateFlags_SUB(Size, Dest, Src); break;
+  switch (EffectiveALUIROp) {
+  case FEXCore::IR::IROps::OP_ADD: {
+    Ref FlagRes = CalculateFlags_ADD(Size, Dest, Src);
+    if (!UnlockedMemRMW) Result = FlagRes;
+    break;
+  }
+  case FEXCore::IR::IROps::OP_SUB: {
+    Ref FlagRes = CalculateFlags_SUB(Size, Dest, Src);
+    if (!UnlockedMemRMW) Result = FlagRes;
+    break;
+  }
   case FEXCore::IR::IROps::OP_XOR:
   case FEXCore::IR::IROps::OP_AND:
   case FEXCore::IR::IROps::OP_OR: {
@@ -5153,7 +5199,7 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
 
   if (DestRAX) {
     StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Result, ResultSize);
-  } else if (!DestIsLockedMem(Op)) {
+  } else if (!DestIsLockedMem(Op) && !UnlockedMemRMW) {
     StoreResultGPR_WithOpSize(Op, Op->Dest, Result, ResultSize, OpSize::iInvalid, MemoryAccessType::DEFAULT);
   }
 }

@@ -794,30 +794,6 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   auto CurrentIR = IREmit->ViewIR();
   Worklist.clear();   // (empty after every run: the loop below drains it)
 
-  if (fexc_slice1) {
-    fexc_pre_nzcv.clear();
-    Ref Guest = nullptr;
-    uint64_t GuestOffset = 0;
-    bool Writer = false, Saved = false;
-    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-      for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
-        if (IROp->Op == OP_GUESTOPCODE) {
-          Guest = CodeNode;
-          GuestOffset = IROp->C<IROp_GuestOpcode>()->GuestEntryOffset;
-          Writer = Saved = false;
-        } else if (FexcPrecision::FaultPoint(IROp->Op)) {
-          if (Writer && !Saved && Guest) {
-            // The JIT saves the incoming NZCV in a register at the instruction start (shim/fexc_sites.inc).
-            fexc_pre_nzcv.insert(GuestOffset);
-            Saved = true;
-          }
-        } else if (IROp->Op != OP_INVALIDATEFLAGS && ((Classify(IROp).Write() & FLAG_NZCV) || IR::ImplicitFlagClobber(IROp->Op))) {
-          Writer = true;
-        }
-      }
-    }
-  }
-
   // Initialize CFG
   ControlFlowGraph CFG {.BlockMap = BlockMap, .IR = CurrentIR};
   CFG.Init(Worklist, CurrentIR.GetHeader()->BlockCount);
@@ -880,6 +856,33 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
   if (CurrentIR.GetHeader()->ReadsParity) {
     OptimizeParity(IREmit, CurrentIR, CFG);
+  }
+
+  // natemu slice1: compute fexc_pre_nzcv AFTER dead-flag elimination so eliminated/replaced pre-fault flag
+  // writes never emit a dead `mrs x25, nzcv`.
+  if (fexc_slice1) {
+    auto FinalIR = IREmit->ViewIR();
+    fexc_pre_nzcv.clear();
+    Ref Guest = nullptr;
+    uint64_t GuestOffset = 0;
+    bool Writer = false, Saved = false;
+    for (auto [BlockNode, BlockHeader] : FinalIR.GetBlocks()) {
+      for (auto [CodeNode, IROp] : FinalIR.GetCode(BlockNode)) {
+        if (IROp->Op == OP_GUESTOPCODE) {
+          Guest = CodeNode;
+          GuestOffset = IROp->C<IROp_GuestOpcode>()->GuestEntryOffset;
+          Writer = Saved = false;
+        } else if (FexcPrecision::FaultPoint(IROp->Op)) {
+          if (Writer && !Saved && Guest) {
+            // The JIT saves the incoming NZCV in a register at the instruction start (shim/fexc_sites.inc).
+            fexc_pre_nzcv.insert(GuestOffset);
+            Saved = true;
+          }
+        } else if (IROp->Op != OP_INVALIDATEFLAGS && ((Classify(IROp).Write() & FLAG_NZCV) || IR::ImplicitFlagClobber(IROp->Op))) {
+          Writer = true;
+        }
+      }
+    }
   }
 }
 

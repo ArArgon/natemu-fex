@@ -644,8 +644,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           }
         }
 
-        if (fexc_slice1 && (FexcPrecision::GuestMemOp(IROp->Op) || FexcPrecision::StaticBarrier(IROp->Op) || IROp->Op == OP_GUESTOPCODE)) {
-          if (FexcPrecision::LoadsInto(IROp->Op)) {
+        if (fexc_slice1 && (FexcPrecision::FaultPoint(IROp->Op) || FexcPrecision::StaticBarrier(IROp->Op))) {
+          if (FexcPrecision::LoadsInto(IROp)) {
             PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
           }
           PhysicalRegister Keep = PhysicalRegister::Invalid();
@@ -658,6 +658,13 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                 Classes[FEXCore::ToUnderlying(C)].RegToSSA[r] = CodeNode;
               }
             }
+          }
+        } else if (fexc_slice1 && IROp->Op == OP_GUESTOPCODE) {
+          // Keep PF/AF per-instruction boundaries for P6 while allowing GPR/XMM coalescing across pure-ALU instructions.
+          auto& GPR = Classes[FEXCore::ToUnderlying(RegClass::GPRFixed)];
+          if (GPR.Count >= 2) {
+            GPR.RegToSSA[GPR.Count - 2] = CodeNode;
+            GPR.RegToSSA[GPR.Count - 1] = CodeNode;
           }
         }
 
@@ -792,7 +799,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // Assign destinations.
       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
         AssignReg(IROp, BlockIROp, CodeNode, IROp);
-        if (fexc_slice1 && FexcPrecision::LoadsInto(IROp->Op) && CodeNode->GetUses() == 0) {
+        if (fexc_slice1 && FexcPrecision::GuestMemOp(IROp->Op) && CodeNode->GetUses() == 0) {
           FreeReg(PhysicalRegister(CodeNode));
         }
       }
