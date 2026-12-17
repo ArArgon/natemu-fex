@@ -374,6 +374,11 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
       }
     }
   } else { // Dst same as Vector2
+    if (HostSupportsAFP) {
+      // Backport(FEX#6232, db7e5d7fd): with FPCR.NEP=1 (AFP), ScalarEmit(VTMP1, ...) preserves VTMP1's
+      // upper lanes and creates a false data dependency on VTMP1's prior value. Break it by moving Vector1.
+      mov(VTMP1.Q(), Vector1.Q());
+    }
 
     ScalarEmit(VTMP1, Vector1, Vector2);
 
