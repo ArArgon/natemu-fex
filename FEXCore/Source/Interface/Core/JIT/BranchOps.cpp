@@ -70,7 +70,7 @@ DEF_OP(ExitFunction) {
       svc(FEXC_SVC_LINK);
     } else if (IsInlineConstant(Op->NewRIP, &NewRIP)) {
       if (fexc_region) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, NewRIP, FEXCore::CPU::Arm64Emitter::PadType::NOPAD);
+        InsertGuestRIPMove(TMP1, NewRIP);
         FexcDispatchExit();
       } else {
         LoadConstant(ARMEmitter::Size::i64Bit, TMP2, NewRIP, FEXCore::CPU::Arm64Emitter::PadType::AUTOPAD);
