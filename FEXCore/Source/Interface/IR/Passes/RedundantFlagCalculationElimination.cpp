@@ -462,8 +462,11 @@ FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
 // General purpose dead code elimination. Returns whether flag handling should
 // be skipped (because it was removed or could not possibly affect flags).
 bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp) {
-  // Can't remove anything used or with side effects.
-  if (CodeNode->GetUses() > 0 || IR::HasSideEffects(IROp->Op) || (fexc_slice1 && FexcPrecision::GuestMemOp(IROp->Op))) {
+  // Can't remove anything used or with side effects. Under fexc_slice1, guest memory ops (faults) and
+  // SIMD FP ops (sticky FPSR/MXCSR flags) are architecturally observable even when their value is overwritten
+  // before use (e.g., deferred/pinned avx_high upper half overwritten by a later AVX op or VZEROALL).
+  if (CodeNode->GetUses() > 0 || IR::HasSideEffects(IROp->Op) ||
+      (fexc_slice1 && (FexcPrecision::GuestMemOp(IROp->Op) || FexcPrecision::SimdFPOp(IROp->Op)))) {
     return false;
   }
 

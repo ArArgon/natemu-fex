@@ -814,7 +814,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // Assign destinations.
       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
         AssignReg(IROp, BlockIROp, CodeNode, IROp);
-        if (fexc_slice1 && FexcPrecision::GuestMemOp(IROp->Op) && CodeNode->GetUses() == 0) {
+        if (fexc_slice1 && (FexcPrecision::GuestMemOp(IROp->Op) || FexcPrecision::SimdFPOp(IROp->Op)) && CodeNode->GetUses() == 0) {
           FreeReg(PhysicalRegister(CodeNode));
         }
       }
