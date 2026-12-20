@@ -1248,38 +1248,85 @@ public:
     }
   }
 
+  bool IsNamedVectorZero(Ref Value) {
+    if (!Value) return false;
+    auto Header = GetOpHeader(WrapNode(Value));
+    if (Header->Op == OP_LOADNAMEDVECTORCONSTANT) {
+      auto Const = Header->C<IR::IROp_LoadNamedVectorConstant>();
+      return Const->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO;
+    }
+    return false;
+  }
+
   void StoreContextHelper(IR::OpSize Size, RegClass Class, Ref Value, uint32_t Offset) {
     // For i128Bit, we won't see a normal Constant to inline, but as a special
     // case we can replace with a 2x64-bit store which can use inline zeroes.
     if (Size == OpSize::i128Bit) {
-      auto Header = GetOpHeader(WrapNode(Value));
       const auto MAX_STP_OFFSET = (252 * 4);
 
-      if (Offset <= MAX_STP_OFFSET && Header->Op == OP_LOADNAMEDVECTORCONSTANT) {
-        auto Const = Header->C<IR::IROp_LoadNamedVectorConstant>();
+      if (Offset <= MAX_STP_OFFSET && IsNamedVectorZero(Value)) {
+        Ref Zero = _Constant(0);
+        Ref STP = _StoreContextPair(IR::OpSize::i64Bit, RegClass::GPR, Zero, Zero, Offset);
 
-        if (Const->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO) {
-          Ref Zero = _Constant(0);
-          Ref STP = _StoreContextPair(IR::OpSize::i64Bit, RegClass::GPR, Zero, Zero, Offset);
-
-          // XXX: This works around InlineConstant not having an associated
-          // register class, else we'd just do InlineConstant above.
-          Ref InlineZero = _InlineConstant(0);
-          ReplaceNodeArgument(STP, 0, InlineZero);
-          ReplaceNodeArgument(STP, 1, InlineZero);
-          return;
-        }
+        // XXX: This works around InlineConstant not having an associated
+        // register class, else we'd just do InlineConstant above.
+        Ref InlineZero = _InlineConstant(0);
+        ReplaceNodeArgument(STP, 0, InlineZero);
+        ReplaceNodeArgument(STP, 1, InlineZero);
+        return;
       }
     }
 
     _StoreContext(Size, Class, Value, Offset);
   }
 
-  // natemu slice1 (I8 review): the next per-instruction flush stores the written YMM upper halves but keeps them cached
-  // (Core.cpp sets it for a register-only vector instruction), and how many are cached now.
-  bool FexcKeepAVXHigh = false;
+  // natemu slice1 AVX_HIGH deferred writeback + LRU read-cache controls (set by Core.cpp before FlushRegisterCache(true)).
+  bool FexcDeferAVXHigh = false;
+  int FexcAVXHighBudget = 0;
+  uint16_t FexcAVXHighProtectMask = 0;
+  struct FexcPendingAvxHighMap {
+    bool Active = false;
+    uint16_t ZeroMask = 0;
+    Ref Live[16] {};
+  };
+  uint64_t FexcPinnedAVXHighMask() const {
+    if (!fexc_slice1 || !fexc_region || fexc_region_pin_count == 0) return 0;
+    uint64_t M = 0;
+    for (uint8_t k = 0; k < fexc_region_pin_count; ++k) {
+      M |= (1ull << (AVXHigh0Index + fexc_region_pin_xmm[k]));
+    }
+    return M;
+  }
+  FexcPendingAvxHighMap FexcCaptureDirtyAVXHigh() {
+    FexcPendingAvxHighMap M {};
+    uint64_t Dirty = RegCache.Written & (((1ull << (AVXHigh15Index - AVXHigh0Index + 1)) - 1) << AVXHigh0Index) & ~FexcPinnedAVXHighMask();
+    while (Dirty) {
+      uint32_t Idx = std::countr_zero(Dirty);
+      Dirty &= Dirty - 1;
+      uint32_t r = Idx - AVXHigh0Index;
+      Ref Val = RegCache.Value[Idx];
+      if (!Val) continue;
+      if (IsNamedVectorZero(Val)) {
+        M.ZeroMask |= uint16_t(1u << r);
+      } else {
+        M.Live[r] = Val;
+      }
+      M.Active = true;
+    }
+    return M;
+  }
+  void FexcEmitAvxHighMap(const FexcPendingAvxHighMap& M) {
+    if (!M.Active) return;
+    for (uint32_t r = 0; r < 16; ++r) {
+      if (M.Live[r]) _FexcAvxHighSlot(M.Live[r], uint8_t(r));
+    }
+    _FexcAvxHighMap(M.ZeroMask);
+  }
   int FexcCachedAVXHigh() const {
     return std::popcount(RegCache.Cached & (((1ull << (AVXHigh15Index - AVXHigh0Index + 1)) - 1) << AVXHigh0Index));
+  }
+  bool FexcHasDirtyAVXHigh() const {
+    return (RegCache.Written & (((1ull << (AVXHigh15Index - AVXHigh0Index + 1)) - 1) << AVXHigh0Index)) != 0;
   }
   void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false) {
     // At block boundaries, fix up the carry flag.
@@ -1300,6 +1347,8 @@ public:
         DefIndex = 0;
       }
       RegCache.Index = 0;
+      RegCache.AVXHighZeroInMem = 0;
+      RegCache.AVXHighClock = 0;
     }
 
     if (!MMXOnly) {
@@ -1316,32 +1365,70 @@ public:
 
     // We have an SRA only mode that exists as a hack to make register caching
     // less aggressive. We should get rid of this once RA can take it.
-    uint64_t Mask = ~0ULL;
-    uint64_t Keep = 0;   // natemu: written back but still cached
+    uint64_t WriteMask = ~0ULL;
+    uint64_t EvictMask = ~0ULL;
 
     if (SRAOnly) {
       const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
       const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
-
-      // natemu (fexc_slice1): DF is guest state the resident banks at a fault (the guest-state page), so cld/std store it
-      // in their own instruction like a static register, never sunk to the block end or merged with a later write.
-      // natemu (fexc_slice1, I8): likewise the YMM upper halves (avx_high, the resident's XSAVE component 2 and the state a
-      // fault reports): each instruction stores the ones it wrote, so no write is dropped (VZEROUPPER's invalidation) or sunk.
       const uint64_t AVXHighMask = ((1ull << (AVXHigh15Index - AVXHigh0Index + 1)) - 1) << AVXHigh0Index;
-      // natemu (fexc_slice1, I9): and the MMX registers (MM0..MM7, the x87 slots' low halves): each instruction stores the
-      // ones it wrote (with FEX's FFFFH in bits 79:64), and none stays cached across an instruction, which may be x87 code
-      // writing the same slot through the stack pass.
       const uint64_t MMMask = ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
-      Mask &= (GPRMask | FPRMask | (fexc_slice1 ? (1ull << DFIndex) | AVXHighMask | MMMask : 0));
-      // (I8 review: before a register-only vector instruction, FexcKeepAVXHigh (Core.cpp), the stored upper halves stay
-      // cached too, so the next one reads its register instead of reloading what was just stored: write-through.)
-      if (FexcKeepAVXHigh) Keep = AVXHighMask;
-      Bits &= Mask;
+
+      if (fexc_slice1) {
+        const uint64_t PinnedAVX = FexcPinnedAVXHighMask();
+        uint64_t BaseMask = GPRMask | FPRMask | (1ull << DFIndex) | MMMask | PinnedAVX;
+        // LRU eviction of cached non-zero, non-pinned AVXHigh entries down to FexcAVXHighBudget (preferring unprotected slots).
+        // Deferred-zero entries cost zero host vector registers (reconstructed via ZeroMask in AVXHIGHMAP).
+        uint64_t AVXEvict = 0;
+        uint64_t CachedAVX = RegCache.Cached & AVXHighMask & ~PinnedAVX;
+        uint64_t NonZeroCached = 0;
+        {
+          uint64_t Scan = CachedAVX;
+          while (Scan) {
+            uint32_t Idx = std::countr_zero(Scan);
+            Scan &= Scan - 1;
+            if (!IsNamedVectorZero(RegCache.Value[Idx])) {
+              NonZeroCached |= (1ull << Idx);
+            }
+          }
+        }
+        int Budget = std::max(0, FexcAVXHighBudget);
+        while (std::popcount(NonZeroCached & ~AVXEvict) > Budget) {
+          uint64_t Rem = NonZeroCached & ~AVXEvict;
+          int BestUnprot = -1;
+          uint32_t BestUnprotTick = UINT32_MAX;
+          int BestAny = -1;
+          uint32_t BestAnyTick = UINT32_MAX;
+          while (Rem) {
+            uint32_t Idx = std::countr_zero(Rem);
+            Rem &= Rem - 1;
+            int r = int(Idx) - AVXHigh0Index;
+            uint32_t Tick = RegCache.AVXHighTouch[r];
+            if (Tick <= BestAnyTick) {
+              BestAnyTick = Tick;
+              BestAny = r;
+            }
+            if ((FexcAVXHighProtectMask & (1u << r)) == 0 && Tick <= BestUnprotTick) {
+              BestUnprotTick = Tick;
+              BestUnprot = r;
+            }
+          }
+          int Victim = (BestUnprot >= 0) ? BestUnprot : BestAny;
+          AVXEvict |= (1ull << (AVXHigh0Index + Victim));
+        }
+        EvictMask = BaseMask | AVXEvict;
+        WriteMask = BaseMask | (FexcDeferAVXHigh ? AVXEvict : AVXHighMask);
+      } else {
+        WriteMask = GPRMask | FPRMask;
+        EvictMask = WriteMask;
+      }
+      Bits &= WriteMask;
     }
 
     if (MMXOnly) {
-      Mask &= ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
-      Bits &= Mask;
+      WriteMask &= ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
+      EvictMask = WriteMask;
+      Bits &= WriteMask;
     }
 
     while (Bits != 0) {
@@ -1358,6 +1445,10 @@ public:
       } else if (Index >= FPR0Index && Index <= FPR15Index) {
         Ref R = _StoreRegister(Value, VectorSize);
         R->Reg = PhysicalRegister(RegClass::FPRFixed, Index - FPR0Index).Raw;
+      } else if (Index >= AVXHigh0Index && fexc_slice1 && fexc_region && fexc_region_xmm_to_pin[Index - AVXHigh0Index] >= 0) {
+        const uint8_t Slot = uint8_t(fexc_region_xmm_to_pin[Index - AVXHigh0Index]);
+        Ref R = _StoreRegister(Value, VectorSize);
+        R->Reg = PhysicalRegister(RegClass::FPRFixed, 16 + Slot).Raw;
       } else if (Index == DFIndex) {
         _StoreContextGPR(OpSize::i8Bit, Value, offsetof(Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
       } else {
@@ -1369,21 +1460,38 @@ public:
         LOGMAN_THROW_A_FMT(Offset != ~0U, "Invalid offset");
 
         // Use stp where possible to store multiple values at a time. This accelerates AVX.
-        // TODO: this is all really confusing because of backwards iteration,
-        // can we peel back that hack?
         const auto SizeInt = IR::OpSizeToSize(Size);
-        // natemu slice1 (I8 review): no STP for the YMM upper halves (one STR each, as a later single LDR reads them).
-        if ((Bits & NextBit) && !Partial && Size >= OpSize::i32Bit && CacheIndexToContextOffset(Index - 1) == Offset - SizeInt &&
-            !(fexc_slice1 && Index >= AVXHigh0Index) &&
-            (Offset - SizeInt) / SizeInt < 64) {
+        bool PairAllowed = (Bits & NextBit) && !Partial && Size >= OpSize::i32Bit &&
+                           CacheIndexToContextOffset(Index - 1) == Offset - SizeInt &&
+                           (Offset - SizeInt) / SizeInt < 64;
+        if (PairAllowed && Index >= AVXHigh0Index) {
+          // Never pair with a region-pinned avx_high slot, and keep STP xzr, xzr for zero stores.
+          if ((fexc_region && fexc_region_xmm_to_pin[Index - 1 - AVXHigh0Index] >= 0) ||
+              IsNamedVectorZero(Value) || IsNamedVectorZero(RegCache.Value[Index - 1])) {
+            PairAllowed = false;
+          }
+        }
+        if (PairAllowed) {
           LOGMAN_THROW_A_FMT(CacheIndexClass(Index - 1) == Class, "construction");
           LOGMAN_THROW_A_FMT((Offset % SizeInt) == 0, "construction");
           Ref ValueNext = RegCache.Value[Index - 1];
 
           _StoreContextPair(Size, Class, ValueNext, Value, Offset - SizeInt);
+          if (Index >= AVXHigh0Index) {
+            RegCache.AVXHighZeroInMem &= ~(1u << (Index - AVXHigh0Index));
+            RegCache.AVXHighZeroInMem &= ~(1u << (Index - 1 - AVXHigh0Index));
+          }
           Bits &= ~NextBit;
         } else {
           StoreContextHelper(Size, Class, Value, Offset);
+          if (Index >= AVXHigh0Index) {
+            uint16_t ZBit = uint16_t(1u << (Index - AVXHigh0Index));
+            if (IsNamedVectorZero(Value)) {
+              RegCache.AVXHighZeroInMem |= ZBit;
+            } else {
+              RegCache.AVXHighZeroInMem &= ~ZBit;
+            }
+          }
           // If Partial and MMX register, then we need to store all 1s in bits 64-80
           if (Partial && Index >= MM0Index && Index <= MM7Index) {
             _StoreContextGPR(OpSize::i16Bit, Constant(0xFFFF), Offset + 8);
@@ -1394,9 +1502,9 @@ public:
       Bits &= ~(1ull << Index);
     }
 
-    RegCache.Written &= ~Mask;
-    RegCache.Cached &= ~(Mask & ~Keep);
-    RegCache.Partial &= ~(Mask & ~Keep);
+    RegCache.Written &= ~WriteMask;
+    RegCache.Cached &= ~EvictMask;
+    RegCache.Partial &= ~EvictMask;
   }
 
   IR::OpSize GetGPROpSize() const {
@@ -2125,6 +2233,11 @@ private:
 
     // The index of the current instruction in the current block.
     uint32_t Index;
+
+    // natemu: LRU touch timestamps and known-zero memory tracking for AVXHigh0..15.
+    uint32_t AVXHighTouch[16];
+    uint32_t AVXHighClock;
+    uint16_t AVXHighZeroInMem;
   } RegCache {};
 
   void InvalidateReg(uint8_t Index) {
@@ -2154,6 +2267,9 @@ private:
     if (!(RegCache.Cached & Bit)) {
       if (Index == DFIndex) {
         RegCache.Value[Index] = _LoadDF();
+      } else if (Index >= AVXHigh0Index && fexc_slice1 && fexc_region && fexc_region_xmm_to_pin[Index - AVXHigh0Index] >= 0) {
+        const uint8_t Slot = uint8_t(fexc_region_xmm_to_pin[Index - AVXHigh0Index]);
+        RegCache.Value[Index] = _LoadRegister(16 + Slot, RegClass::FPR, Size);
       } else if ((Index >= MM0Index && Index <= MM7Index) || Index >= AVXHigh0Index) {
         RegCache.Value[Index] = _LoadContext(Size, Class, Offset);
 
@@ -2170,6 +2286,10 @@ private:
       }
 
       RegCache.Cached |= Bit;
+    }
+
+    if (Index >= AVXHigh0Index) {
+      RegCache.AVXHighTouch[Index - AVXHigh0Index] = ++RegCache.AVXHighClock;
     }
 
     return RegCache.Value[Index];
@@ -2246,7 +2366,18 @@ private:
 
     RegCache.Value[Index] = Value;
     RegCache.Cached |= Bit;
-    RegCache.Written |= Bit;
+    if (Index >= AVXHigh0Index) {
+      int r = Index - AVXHigh0Index;
+      RegCache.AVXHighTouch[r] = ++RegCache.AVXHighClock;
+      const bool IsPinned = fexc_slice1 && fexc_region && fexc_region_xmm_to_pin[r] >= 0;
+      if (!IsPinned && fexc_slice1 && IsNamedVectorZero(Value) && (RegCache.AVXHighZeroInMem & (1u << r))) {
+        RegCache.Written &= ~Bit;
+      } else {
+        RegCache.Written |= Bit;
+      }
+    } else {
+      RegCache.Written |= Bit;
+    }
     RegCache.PrevDef[Index] = RegCache.LastDef[Index];
     RegCache.PrevDefIndex[Index] = RegCache.LastDefIndex[Index];
     RegCache.LastDef[Index] = Value;

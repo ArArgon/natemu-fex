@@ -347,7 +347,14 @@ public:
   bool IsValueVectorAllOnes(OrderedNodeWrapper ssa) const {
     auto RealNode = ssa.GetNode(DualListData.ListBegin());
     const auto* IROp = RealNode->Op(DualListData.DataBegin());
-    return IROp->Op == OP_VCMPEQ && IROp->Args[0].ID() == IROp->Args[1].ID();
+    if (IROp->Op == OP_VCMPEQ && IROp->Args[0].ID() == IROp->Args[1].ID()) {
+      return true;
+    }
+    if (IROp->Op == OP_VECTORIMM && IROp->ElementSize == OpSize::i8Bit &&
+        IROp->C<IROp_VectorImm>()->Immediate == 0xFF) {
+      return true;
+    }
+    return false;
   }
 
   // Returns true if the value is a load of register Reg of class Class.

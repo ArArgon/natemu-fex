@@ -23,6 +23,7 @@ $end_info$
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
+#include <fexc_hook.h>
 #include <FEXCore/Utils/LongJump.h>
 
 #include <CodeEmitter/Emitter.h>
@@ -142,13 +143,24 @@ private:
   }
 
   [[nodiscard]]
+  ARMEmitter::VRegister FexcFPRFixed(uint8_t Reg) const {
+    if (Reg < StaticFPRegisters.size()) {
+      return StaticFPRegisters[Reg];
+    }
+    const uint8_t K = fexc_region_pin_count;
+    const uint8_t Slot = uint8_t(Reg - StaticFPRegisters.size());
+    LOGMAN_THROW_A_FMT(K > 0 && Slot < K, "out of range pinned FPRFixed reg {}", Reg);
+    return GeneralFPRegisters[GeneralFPRegisters.size() - K + Slot];
+  }
+
+  [[nodiscard]]
   ARMEmitter::VRegister GetVReg(IR::PhysicalRegister Reg) const {
     const auto RegClass = Reg.AsRegClass();
 
     LOGMAN_THROW_A_FMT(RegClass == IR::RegClass::FPRFixed || RegClass == IR::RegClass::FPR, "Unexpected Class: {}", Reg.Class);
 
     if (RegClass == IR::RegClass::FPRFixed) {
-      return StaticFPRegisters[Reg.Reg];
+      return FexcFPRFixed(Reg.Reg);
     } else if (RegClass == IR::RegClass::FPR) {
       return GeneralFPRegisters[Reg.Reg];
     }
@@ -546,6 +558,8 @@ private:
   void FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node);
   void FexcHoistPlan();   // natemu: shim/fexc_sites.inc, the SIMD DE screen's hoisted constants
   void FexcHoistEmit();
+  void FexcRegionPinEmitPrologue();   // Tier 3: load pinned avx_high halves once at region entry
+  void FexcRegionPinEmitEpilogue();   // Tier 3: store writable pinned avx_high halves before external exit
   void FexcCheckTarget(IR::Ref Node);
   void FexcEmitStubs();
   ARMEmitter::ForwardLabel* FexcStub(uint8_t Kind, bool Link);

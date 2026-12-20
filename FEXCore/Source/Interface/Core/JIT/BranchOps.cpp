@@ -57,6 +57,9 @@ DEF_OP(ExitFunction) {
   uint64_t NewRIP;
 
   if (fexc_slice1) {
+    if (fexc_region) {
+      FexcRegionPinEmitEpilogue();
+    }
     // natemu slice1: exits touch no emulator data. A literal exit moves its RIP into x0 and enters the resident's block
     // linker with `svc` (the resident then rewrites the move's first word into a direct branch to the target's entry);
     // a computed exit moves its RIP into x0 and branches to the resident's dispatcher, a `b` the resident relocates when

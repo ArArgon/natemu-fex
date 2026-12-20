@@ -663,14 +663,101 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // state at each fault and exit is exact; across a register-only vector instruction (VEX or SSE map, no memory
         // operand: it can neither fault nor exit) they also stay cached (write-through), so a dependent chain is not a
         // store and reload per instruction. At most 6 stay cached (no spill).
+        bool FexcWantAvxHighMap = false;
         if (fexc_slice1) {
           const uint8_t M = DecodedInfo->FexcMap;
-          Thread->OpDispatcher->FexcKeepAVXHigh = (M == FEXC_MAP_VEX || (M >= FEXC_MAP_TWO && M <= FEXC_MAP_0F3A)) &&
-                                                  !Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo) &&
-                                                  Thread->OpDispatcher->FexcCachedAVXHigh() <= 6;
+          const uint8_t Op = DecodedInfo->OPRaw;
+          const uint8_t ModRMReg = (DecodedInfo->ModRM >> 3) & 7;
+          const bool IsVex = (M == FEXC_MAP_VEX);
+          const uint8_t VexMap = DecodedInfo->FexcVex & 3;
+          const uint8_t VexPP = (DecodedInfo->FexcVex >> 2) & 3;
+          const uint8_t VexOp = DecodedInfo->FexcVexOp;
+
+          const bool IsDiv = (M == FEXC_MAP_PRIMARY && (Op == 0xF6 || Op == 0xF7) && (ModRMReg == 6 || ModRMReg == 7));
+          const bool IsX87 = (M == FEXC_MAP_PRIMARY && Op >= 0xD8 && Op <= 0xDF);
+          const bool IsStrCmp = ((M == FEXC_MAP_0F3A && Op >= 0x60 && Op <= 0x63) ||
+                                 (IsVex && VexMap == 3 && VexOp >= 0x60 && VexOp <= 0x63));
+          const bool IsGather = (IsVex && VexMap == 2 && VexPP == 1 && VexOp >= 0x90 && VexOp <= 0x93);
+          const bool IsMaskMov = (IsVex && VexMap == 2 && VexPP == 1 &&
+                                  ((VexOp >= 0x2C && VexOp <= 0x2F) || VexOp == 0x8C || VexOp == 0x8E));
+          const bool IsVZero = (IsVex && VexMap == 1 && VexPP == 0 && VexOp == 0x77);
+          const bool IsHeavyVec = (IsVex && (
+            (VexMap == 2 && (VexOp == 0x04 || VexOp == 0x0E || VexOp == 0x0F || VexOp == 0x16 || VexOp == 0x17 ||
+                             VexOp == 0x36 || (VexOp >= 0xDB && VexOp <= 0xDF))) ||
+            (VexMap == 3 && (VexOp == 0x00 || VexOp == 0x01 || VexOp == 0x06 || VexOp == 0x40 || VexOp == 0x41 ||
+                             VexOp == 0x42 || VexOp == 0x44 || VexOp == 0x46)) ||
+            (VexMap == 1 && (VexOp == 0xC6))));
+
+          const bool HasSideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
+          bool FPTraps = false;
+          if ((Thread->OpDispatcher->FexcHasDirtyAVXHigh() || Thread->OpDispatcher->FexcCachedAVXHigh() > 0) &&
+              (IsVex || (M >= FEXC_MAP_TWO && M <= FEXC_MAP_0F3A) || IsX87)) {
+            FPTraps = (uint64_t(fexc_simd_unmasked) != 0) || (fexc_no_afp && bool(fexc_accurate)) ||
+                      (uint64_t(fexc_x87_unmasked) != 0) || FexcX87TrapFlags();
+          }
+
+          const bool NoDispatch = !TableInfo || !TableInfo->OpcodeDispatcher.OpDispatch;
+          const bool CanFaultOrExit = NoDispatch || HasSideEffects || IsDiv || IsX87 || IsStrCmp || FPTraps;
+          const bool IsBlockEndOrRip = TableInfo && (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_BLOCK_END | X86Tables::InstFlags::FLAGS_SETS_RIP));
+          const bool HasRep = (DecodedInfo->Flags & (X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
+          const bool IsVexMxcsr = (IsVex && VexMap == 1 && VexOp == 0xAE);
+          const bool IsSimplePrimaryMem = (M == FEXC_MAP_PRIMARY) && (
+            (Op >= 0x88 && Op <= 0x8B) || Op == 0xC6 || Op == 0xC7 ||
+            (Op <= 0x3B && (Op & 7) <= 3) || (Op >= 0x80 && Op <= 0x85) ||
+            Op == 0x69 || Op == 0x6B || (Op >= 0x50 && Op <= 0x5F) || Op == 0x8F);
+          const bool IsSimpleTwoByteMem = (M == FEXC_MAP_TWO) && (
+            Op == 0xB6 || Op == 0xB7 || Op == 0xBE || Op == 0xBF || Op == 0xAF ||
+            (Op >= 0x10 && Op <= 0x17) || (Op >= 0x28 && Op <= 0x2F) ||
+            (Op >= 0x51 && Op <= 0x7F) || (Op >= 0xD0 && Op <= 0xFF));
+          // Item 6: defer dirty avx_high across faulting memory ops & gathers via AVXHIGHMAP side-table recovery.
+          const bool CanUseAvxHighMap = !NoDispatch && HasSideEffects && !IsBlockEndOrRip && !IsLocked && !HasRep &&
+                                        !IsDiv && !IsX87 && !IsStrCmp && !FPTraps && !IsMaskMov && !IsVZero && !IsVexMxcsr &&
+                                        (IsVex || IsSimplePrimaryMem || IsSimpleTwoByteMem);
+
+          uint16_t Protect = 0;
+          auto MarkXMM = [&](const FEXCore::X86Tables::DecodedOperand& O) {
+            if (O.IsGPR()) {
+              auto g = O.Data.GPR.GPR;
+              if (g >= FEXCore::X86State::REG_XMM_0 && g <= FEXCore::X86State::REG_XMM_15) {
+                Protect |= uint16_t(1u << (g - FEXCore::X86State::REG_XMM_0));
+              }
+            }
+          };
+          MarkXMM(DecodedInfo->Dest);
+          MarkXMM(DecodedInfo->Src[0]);
+          MarkXMM(DecodedInfo->Src[1]);
+          MarkXMM(DecodedInfo->Src[2]);
+
+          int Budget = 8;
+          if (NoDispatch || IsMaskMov || IsStrCmp || IsX87 || FPTraps) {
+            Budget = 0;
+          } else if (IsVZero) {
+            // VZEROUPPER/VZEROALL overwrites all avx_high slots with zero; avoid dead flushes right before it.
+            Budget = 16;
+          } else if (IsGather) {
+            Budget = CanUseAvxHighMap ? 3 : 0;
+          } else if (IsHeavyVec) {
+            Budget = 6;
+          } else if (CanUseAvxHighMap) {
+            Budget = 8;
+          }
+          if (fexc_region && fexc_region_pin_count > 0 && !IsVZero) {
+            Budget = std::max(0, Budget - int(fexc_region_pin_count));
+          }
+
+          Thread->OpDispatcher->FexcDeferAVXHigh = (!CanFaultOrExit || CanUseAvxHighMap);
+          Thread->OpDispatcher->FexcAVXHighBudget = Budget;
+          Thread->OpDispatcher->FexcAVXHighProtectMask = Protect;
+          FexcWantAvxHighMap = CanUseAvxHighMap;
         }
         Thread->OpDispatcher->FlushRegisterCache(true);
-        Thread->OpDispatcher->FexcKeepAVXHigh = false;
+        Thread->OpDispatcher->FexcDeferAVXHigh = false;
+        Thread->OpDispatcher->FexcAVXHighBudget = 0;
+        Thread->OpDispatcher->FexcAVXHighProtectMask = 0;
+        FEXCore::IR::OpDispatchBuilder::FexcPendingAvxHighMap FexcAvxMap {};
+        if (fexc_slice1 && FexcWantAvxHighMap) {
+          FexcAvxMap = Thread->OpDispatcher->FexcCaptureDirtyAVXHigh();
+        }
 
         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
           const uint64_t GuestBase = FexcGuestBase(GuestRIP);
@@ -735,7 +822,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             Thread->OpDispatcher->NrConstants = 0;
           }
           Thread->OpDispatcher->FexcSegBegin(fexc_slice1 && FexcSlice1::FexcSegLimited(*DecodedInfo));   // natemu (M2 checkpoint C)
+          auto FexcAvxStartBlock = Thread->OpDispatcher->GetCurrentBlock();
           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+          if (fexc_slice1 && FexcAvxMap.Active) {
+            if (Thread->OpDispatcher->GetCurrentBlock() != FexcAvxStartBlock) std::abort();
+            Thread->OpDispatcher->FexcEmitAvxHighMap(FexcAvxMap);
+          }
           if (fexc_slice1) Thread->OpDispatcher->FexcEndMMX();   // natemu (I9): an MMX instruction's TOP and tags, last
           if (fexc_slice1 && IsLocked) {
             Thread->OpDispatcher->NrConstants = 0;

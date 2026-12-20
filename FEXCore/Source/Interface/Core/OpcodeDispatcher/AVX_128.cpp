@@ -197,6 +197,21 @@ void OpDispatchBuilder::AVX128_VectorALU(OpcodeArgs, IROps IROp, IR::OpSize Elem
   const auto SrcSize = GetSrcSize(Op);
   const auto Is128Bit = SrcSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  // natemu proto: self-compare (vpcmpeq r, r, r -> all-ones) and self-sub (vpsub r, r, r -> zero)
+  // avoid dead loads of both low and high halves.
+  if (Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    if (IROp == OP_VCMPEQ) {
+      Ref AllOnes = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0xFF);
+      Ref High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : AllOnes;
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = AllOnes, .High = High});
+      return;
+    }
+    if (IROp == OP_VSUB) {
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, AVX128_Zext(LoadZeroVector(OpSize::i128Bit)));
+      return;
+    }
+  }
+
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   DeriveOp(Result_Low, IROp, _VAdd(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low));
@@ -357,10 +372,12 @@ void OpDispatchBuilder::AVX128_VZERO(OpcodeArgs) {
 
     InvalidateHighAVXRegisters();
     _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
+    RegCache.AVXHighZeroInMem = Is64BitMode ? 0xFFFFu : 0x00FFu;
   } else {
     // Likewise, VZEROUPPER will only ever zero only up to the first 16 registers
     InvalidateHighAVXRegisters();
     _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
+    RegCache.AVXHighZeroInMem = Is64BitMode ? 0xFFFFu : 0x00FFu;
   }
 }
 
@@ -913,26 +930,54 @@ void OpDispatchBuilder::AVX128_MOVMSKB(OpcodeArgs) {
   const auto SrcSize = GetSrcSize(Op);
   const auto Is128Bit = SrcSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  // Detect byte comparison mask (every byte 0x00 or 0xFF) so we can skip redundant CMLT #0.
+  auto IsByteBoolMask = [this](auto&& Self, OrderedNodeWrapper W, int Depth) -> bool {
+    if (W.IsInvalid()) return false;
+    auto H = GetOpHeader(W);
+    if ((H->Op == OP_VCMPEQ || H->Op == OP_VCMPGT) && H->ElementSize == OpSize::i8Bit) {
+      return true;
+    }
+    if (Depth < 2 && (H->Op == OP_VOR || H->Op == OP_VAND || H->Op == OP_VANDN || H->Op == OP_VXOR)) {
+      return Self(Self, H->Args[0], Depth + 1) && Self(Self, H->Args[1], Depth + 1);
+    }
+    return false;
+  };
+  bool LowIsBool = false, HighIsBool = false;
+  if (Op->Src[0].IsGPR()) {
+    const uint8_t RegIndex = Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0;
+    if (Ref L = RegCache.LastDef[FPR0Index + RegIndex]) {
+      LowIsBool = IsByteBoolMask(IsByteBoolMask, WrapNode(L), 0);
+    }
+    if (!Is128Bit) {
+      if (Ref H = RegCache.LastDef[AVXHigh0Index + RegIndex]) {
+        HighIsBool = IsByteBoolMask(IsByteBoolMask, WrapNode(H), 0);
+      }
+    }
+  }
+
   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   Ref VMask = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_MOVMASKB);
 
-  auto Mask1Byte = [this](Ref Src, Ref VMask) {
-    auto VCMP = _VCMPLTZ(OpSize::i128Bit, OpSize::i8Bit, Src);
-    auto VAnd = _VAnd(OpSize::i128Bit, VCMP, VMask);
+  auto PrepHalf = [this](Ref Half, Ref VMask, bool IsBool) {
+    Ref SignMask = IsBool ? Half : _VCMPLTZ(OpSize::i128Bit, OpSize::i8Bit, Half);
+    return _VAnd(OpSize::i128Bit, SignMask, VMask);
+  };
 
+  Ref Result {};
+  if (Is128Bit) {
+    auto VAnd = PrepHalf(Src.Low, VMask, LowIsBool);
     auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAnd, VAnd);
     auto VAdd2 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAdd1, VAdd1);
     auto VAdd3 = _VAddP(OpSize::i64Bit, OpSize::i8Bit, VAdd2, VAdd2);
-
-    ///< 16-bits of data per 128-bit
-    return _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, VAdd3, 0);
-  };
-
-  Ref Result = Mask1Byte(Src.Low, VMask);
-
-  if (!Is128Bit) {
-    auto ResultHigh = Mask1Byte(Src.High, VMask);
-    Result = _Orlshl(OpSize::i64Bit, Result, ResultHigh, 16);
+    Result = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, VAdd3, 0);
+  } else {
+    // Fuse 256-bit vpmovmskb into one 3-step ADDP tree + single 32-bit fmov (13 -> 6-8 insns).
+    auto VAndLo = PrepHalf(Src.Low, VMask, LowIsBool);
+    auto VAndHi = PrepHalf(Src.High, VMask, HighIsBool);
+    auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAndLo, VAndHi);
+    auto VAdd2 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAdd1, VAdd1);
+    auto VAdd3 = _VAddP(OpSize::i64Bit, OpSize::i8Bit, VAdd2, VAdd2);
+    Result = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, VAdd3, 0);
   }
 
   StoreResultGPR(Op, Result);
@@ -2320,11 +2365,8 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   const size_t NumAddrElementBytes = std::min<size_t>(IR::OpSizeToSize(Size), (NumDataElements * IR::OpSizeToSize(AddrElementSize)));
   const bool NeedsHighAddrBytes = NumAddrElementBytes > IR::OpSizeToSize(OpSize::i128Bit);
 
-  auto Dest = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
-  auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, NeedsHighAddrBytes);
-  auto Mask = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
-
-  // Peephole (FEX PR #6011): detect provably all-ones mask (e.g. `vpcmpeqd xmmM, xmmM, xmmM`).
+  // Peephole (FEX PR #6011): detect provably all-ones mask (e.g. `vpcmpeqd xmmM, xmmM, xmmM`)
+  // BEFORE loading Mask/Dest so all-ones gathers avoid dead loads of Mask and Dest.
   bool MaskAllOnesLow = false;
   bool MaskAllOnesHigh = false;
   if (Op->Src[1].IsGPR()) {
@@ -2333,6 +2375,16 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
     MaskAllOnesLow = LowDef && IsValueVectorAllOnes(WrapNode(LowDef));
     const auto HighDef = RegCache.LastDef[AVXHigh0Index + RegIndex];
     MaskAllOnesHigh = !Is128Bit && HighDef && IsValueVectorAllOnes(WrapNode(HighDef));
+  }
+
+  RefPair Dest {};
+  if (!fexc_slice1 || !MaskAllOnesLow || (!Is128Bit && !MaskAllOnesHigh)) {
+    Dest = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit && (!fexc_slice1 || !MaskAllOnesHigh));
+  }
+  auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, NeedsHighAddrBytes);
+  RefPair Mask {};
+  if (!fexc_slice1 || !MaskAllOnesLow || (!Is128Bit && !MaskAllOnesHigh)) {
+    Mask = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit && (!fexc_slice1 || !MaskAllOnesHigh));
   }
 
   // natemu slice1 (gather plan, natemu docs/restructure/gather-fast-path-plan.md 2.1): only with `--bulk` (never a step),
@@ -2360,19 +2412,42 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
     const uint8_t Shift = FEXCore::ilog2(VSIB.Scale);
     Ref Zero = LoadZeroVector(OpSize::i128Bit);
     Ref Loaded[2] = {Zero, Zero};
+    Ref IndexPair = Invalid();
     for (size_t i = 0; i < N; ++i) {
-      Ref Index = _VExtractToGPR(OpSize::i128Bit, AddrElementSize, i < PerIndex ? VSIB.Low : VSIB.High, uint8_t(i % PerIndex));
+      Ref Addr {};
       if (Is64BitMode && Iw == 4) {
-        Index = _Sbfe(OpSize::i64Bit, 32, 0, Index);
+        // Pack two 32-bit indices per 64-bit FPR->GPR extract (halves cross-domain umovs),
+        // and fuse even-lane sxtw+add into a single `add xD, xBase, wIdx, sxtw #Shift`.
+        if ((i & 1) == 0) {
+          IndexPair = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, i < PerIndex ? VSIB.Low : VSIB.High, uint8_t((i % PerIndex) >> 1));
+          if (Base) {
+            Addr = _FexcAddSxtw(OpSize::i64Bit, Base, IndexPair, Shift);
+          } else {
+            Ref Index = _Sbfe(OpSize::i64Bit, 32, 0, IndexPair);
+            Addr = Shift ? _Lshl(AddrOpSize, Index, Constant(Shift)) : Index;
+          }
+        } else {
+          Ref Index = _Ashr(OpSize::i64Bit, IndexPair, Constant(32));
+          Addr = Base ? _AddShift(AddrOpSize, Base, Index, ShiftType::LSL, Shift) :
+                 Shift ? _Lshl(AddrOpSize, Index, Constant(Shift)) : Index;
+        }
+      } else {
+        Ref Index = _VExtractToGPR(OpSize::i128Bit, AddrElementSize, i < PerIndex ? VSIB.Low : VSIB.High, uint8_t(i % PerIndex));
+        Addr = Base ? _AddShift(AddrOpSize, Base, Index, ShiftType::LSL, Shift) :
+               Shift ? _Lshl(AddrOpSize, Index, Constant(Shift)) :
+               (!Is64BitMode && Iw == 8) ? _Bfe(OpSize::i64Bit, 32, 0, Index) : Index;
       }
-      Ref Addr = Base ? _AddShift(AddrOpSize, Base, Index, ShiftType::LSL, Shift) :
-                 Shift ? _Lshl(AddrOpSize, Index, Constant(Shift)) :
-                 (!Is64BitMode && Iw == 8) ? _Bfe(OpSize::i64Bit, 32, 0, Index) : Index;
       const size_t H = i / PerData;
       const uint8_t Lane = uint8_t(i % PerData);
       const bool AllOnes = H ? MaskAllOnesHigh : MaskAllOnesLow;
-      Ref Element = _FexcGatherLoad(ElementLoadSize, H ? Mask.High : Mask.Low, Addr, Lane, AllOnes);
-      Loaded[H] = _VInsElement(OpSize::i128Bit, ElementLoadSize, Lane, 0, Loaded[H], Element);
+      Ref MaskArg = (H ? Mask.High : Mask.Low);
+      if (!MaskArg) MaskArg = Zero;
+      Ref Element = _FexcGatherLoad(ElementLoadSize, MaskArg, Addr, Lane, AllOnes);
+      if (Lane == 0 && AllOnes) {
+        Loaded[H] = Element;
+      } else {
+        Loaded[H] = _VInsElement(OpSize::i128Bit, ElementLoadSize, Lane, 0, Loaded[H], Element);
+      }
     }
     auto Blend = [&](Ref Got, Ref MaskHalf, Ref Old) {
       return _VBSL(OpSize::i128Bit, _VSShrI(OpSize::i128Bit, ElementLoadSize, MaskHalf, uint8_t(Ew * 8 - 1)), Got, Old);

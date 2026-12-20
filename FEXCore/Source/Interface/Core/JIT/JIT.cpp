@@ -675,7 +675,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
-  RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size());
+  RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size() + 4);
   RAPass->SetNumPairRegs(PairRegisters);
 
   {
@@ -944,6 +944,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   fexc_x87_maps.clear();
   std::memset(fexc_x87_slots, 0xff, sizeof fexc_x87_slots);
   fexc_x87_slots_guest = ~0u;
+  fexc_avx_high_maps.clear();
+  std::memset(fexc_avx_high_slots, 0xff, sizeof fexc_avx_high_slots);
+  fexc_avx_high_slots_guest = ~0u;
   fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = false;
   DebugData->FexcEntryPrologues.clear();
   FexcGuest = FexcInsnNative = 0; FexcCf = true; FexcNzcvWritten = FexcNzcvSaved = FexcStoreSeen = false; FexcLoadSite = -1; FexcPendingFused.clear();
@@ -1088,6 +1091,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
             nop();
           }
           FexcHoistEmit();   // natemu: after the prologue record, so the constants are body words
+          if (fexc_region) {
+            FexcRegionPinEmitPrologue();
+          }
         }
       }
 

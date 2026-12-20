@@ -585,8 +585,14 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
   PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
   fextl::vector<bool> FexcStoredTwice(fexc_slice1 ? IR->GetSSACount() : 0, false);
+  fextl::vector<bool> FexcNoSRACoalesce(fexc_slice1 ? IR->GetSSACount() : 0, false);
   SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
   Seen.resize(IR->GetSSACount(), false);
+
+  const uint32_t OrigFPRCount = Classes[FEXCore::ToUnderlying(IR::RegClass::FPR)].Count;
+  if (fexc_slice1 && fexc_region && fexc_region_pin_count > 0 && fexc_region_pin_count < OrigFPRCount) {
+    Classes[FEXCore::ToUnderlying(IR::RegClass::FPR)].Count = OrigFPRCount - fexc_region_pin_count;
+  }
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     // Spilling is local, so reset this per-block
@@ -639,11 +645,20 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
           IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
 
-          if (CodeNode != DecodeSRANode(Header, Node) || (fexc_slice1 && FexcStoredTwice[IR->GetID(CodeNode).Value])) {
+          if (CodeNode != DecodeSRANode(Header, Node) || (fexc_slice1 && (FexcStoredTwice[IR->GetID(CodeNode).Value] || FexcNoSRACoalesce[IR->GetID(CodeNode).Value]))) {
             PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
           }
         }
 
+        if (fexc_slice1 && IROp->Op == OP_FEXCAVXHIGHSLOT) {
+          // Keep values named by AVXHIGHMAP in dedicated v2..v15 from their definition (never evicted from SRA mid-instruction).
+          auto V = IROp->C<IR::IROp_FexcAvxHighSlot>()->Value;
+          V.ClearKill();
+          if (IsValidArg(V)) {
+            FexcNoSRACoalesce[V.ID().Value] = true;
+            PreferredReg[V.ID().Value] = PhysicalRegister::Invalid();
+          }
+        }
         if (fexc_slice1 && (FexcPrecision::FaultPoint(IROp->Op) || FexcPrecision::StaticBarrier(IROp->Op))) {
           if (FexcPrecision::LoadsInto(IROp)) {
             PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
@@ -820,6 +835,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       LOGMAN_THROW_A_FMT(SourceIndex == 0, "Consistent source count in block");
     }
   }
+
+  Classes[FEXCore::ToUnderlying(IR::RegClass::FPR)].Count = OrigFPRCount;
 
   PreferredReg.clear();
   SSAToReg.clear();
