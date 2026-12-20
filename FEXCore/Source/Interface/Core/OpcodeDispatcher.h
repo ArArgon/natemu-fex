@@ -2369,7 +2369,13 @@ private:
     if (Index >= AVXHigh0Index) {
       int r = Index - AVXHigh0Index;
       RegCache.AVXHighTouch[r] = ++RegCache.AVXHighClock;
-      const bool IsPinned = fexc_slice1 && fexc_region && fexc_region_xmm_to_pin[r] >= 0;
+      const int8_t PinSlot = (fexc_slice1 && fexc_region) ? fexc_region_xmm_to_pin[r] : int8_t(-1);
+      const bool IsPinned = PinSlot >= 0;
+      if (IsPinned) {
+        // Defense in depth: any IR store to a pinned avx_high register clears its read-only flag
+        // so exit epilogues and AVXHIGHMAP augmentation always write it back.
+        fexc_region_pin_ro[PinSlot] = false;
+      }
       if (!IsPinned && fexc_slice1 && IsNamedVectorZero(Value) && (RegCache.AVXHighZeroInMem & (1u << r))) {
         RegCache.Written &= ~Bit;
       } else {

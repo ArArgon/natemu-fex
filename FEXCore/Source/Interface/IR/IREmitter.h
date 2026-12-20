@@ -350,8 +350,8 @@ public:
     if (IROp->Op == OP_VCMPEQ && IROp->Args[0].ID() == IROp->Args[1].ID()) {
       return true;
     }
-    if (IROp->Op == OP_VECTORIMM && IROp->ElementSize == OpSize::i8Bit &&
-        IROp->C<IROp_VectorImm>()->Immediate == 0xFF) {
+    if (IROp->Op == OP_VECTORIMM && IROp->Size == OpSize::i128Bit &&
+        IROp->ElementSize == OpSize::i8Bit && IROp->C<IROp_VectorImm>()->Immediate == 0xFF) {
       return true;
     }
     return false;
