@@ -573,7 +573,7 @@ bool DeadFlagCalculationEliminination::SinkComissFlags(IREmitter* IREmit, IRList
         FirstWrap = CurrentIR.GetNode(FirstWrap)->Header.Next;
         continue;
       }
-      if (FirstOp != OP_EXITFUNCTION && FirstOp != OP_GUESTOPCODE) {
+      if (FirstOp != OP_EXITFUNCTION) {
         return false;
       }
       break;
@@ -682,17 +682,17 @@ bool DeadFlagCalculationEliminination::SinkComissFlags(IREmitter* IREmit, IRList
     Ref ANode = nullptr;
     IR::OpSize AFSize = OpSize::i8Bit;
     uint64_t AFConst = 0;
-    if (StoreAFNode && (OtherFlags & FLAG_A) == 0 && (SinkFlags & FLAG_A) != 0) {
+    if (PrevOp->Op == OP_AXFLAG && StoreAFNode && (OtherFlags & FLAG_A) == 0 && (SinkFlags & FLAG_A) != 0) {
       auto StoreAFOp = CurrentIR.GetOp<IROp_StoreAF>(StoreAFNode);
       AFSize = StoreAFOp->Header.Size;
       ANode = CurrentIR.GetNode(StoreAFOp->Value);
       auto AOp = CurrentIR.GetOp<IROp_Header>(ANode);
-      if (AOp->Op == OP_CONSTANT) {
+      if (AOp->Op == OP_CONSTANT && AOp->C<IROp_Constant>()->Constant == 0) {
         SinkAF = true;
-        AFConst = AOp->C<IROp_Constant>()->Constant;
-      } else if (AOp->Op == OP_INLINECONSTANT) {
+        AFConst = 0;
+      } else if (AOp->Op == OP_INLINECONSTANT && AOp->C<IROp_InlineConstant>()->Constant == 0) {
         SinkAF = true;
-        AFConst = AOp->C<IROp_InlineConstant>()->Constant;
+        AFConst = 0;
       }
     }
 
