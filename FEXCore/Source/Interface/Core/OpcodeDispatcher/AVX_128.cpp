@@ -358,6 +358,7 @@ void OpDispatchBuilder::AVX128_VZERO(OpcodeArgs) {
   const auto DstSize = GetDstSize(Op);
   const auto IsVZEROALL = DstSize == Core::CPUState::XMM_AVX_REG_SIZE;
   const auto NumRegs = Is64BitMode ? 16U : 8U;
+  const uint16_t AllMask = Is64BitMode ? 0xFFFFu : 0x00FFu;
 
   if (IsVZEROALL) {
     // NOTE: Despite the name being VZEROALL, this will still only ever
@@ -369,16 +370,29 @@ void OpDispatchBuilder::AVX128_VZERO(OpcodeArgs) {
       ZeroVector = LoadUncachedZeroVector(OpSize::i128Bit);
       AVX128_StoreXMMRegister(i, ZeroVector, false);
     }
-
-    InvalidateHighAVXRegisters();
-    _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
-    RegCache.AVXHighZeroInMem = Is64BitMode ? 0xFFFFu : 0x00FFu;
-  } else {
-    // Likewise, VZEROUPPER will only ever zero only up to the first 16 registers
-    InvalidateHighAVXRegisters();
-    _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
-    RegCache.AVXHighZeroInMem = Is64BitMode ? 0xFFFFu : 0x00FFu;
   }
+
+  InvalidateHighAVXRegisters();
+  if (fexc_slice1) {
+    const uint16_t NeedZero = AllMask & ~RegCache.AVXHighZeroInMem;
+    if (NeedZero != 0) {
+      if (std::popcount(NeedZero) <= 4) {
+        Ref Zero = LoadZeroVector(OpSize::i128Bit);
+        uint16_t M = NeedZero;
+        while (M) {
+          const uint32_t r = std::countr_zero(M);
+          M &= M - 1;
+          StoreContextHelper(OpSize::i128Bit, RegClass::FPR, Zero,
+                             offsetof(FEXCore::Core::CPUState, avx_high) + sizeof(FEXCore::Core::CPUState::avx_high[0]) * r);
+        }
+      } else {
+        _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
+      }
+    }
+  } else {
+    _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
+  }
+  RegCache.AVXHighZeroInMem = AllMask;
 }
 
 void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {

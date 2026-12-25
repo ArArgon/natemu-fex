@@ -570,6 +570,81 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
+    const size_t FexcNumBlocks = CodeBlocks.size();
+    const bool FexcTrackZeroCfg = fexc_slice1 && FexcNumBlocks > 1 && FexcNumBlocks <= 32;
+    uint32_t FexcCfgPreds[32] {};
+    uint32_t FexcCfgSuccs[32] {};
+    uint16_t FexcBlockMayWriteNonZero[32] {};
+    uint16_t FexcBlockOutZeroMem[32] {};
+    uint16_t FexcBlockOutZeroPin[32] {};
+    uint32_t FexcEmittedBlocks = 0;
+    if (FexcTrackZeroCfg) {
+      for (size_t u = 0; u < FexcNumBlocks; ++u) {
+        const auto& B = CodeBlocks[u];
+        for (size_t k = 0; k < B.NumInstructions; ++k) {
+          const auto& D = B.DecodedInstructions[k];
+          if (D.FexcMap != FEXC_MAP_VEX) continue;
+          const uint8_t VMap = D.FexcVex & 3;
+          const uint8_t VPP = (D.FexcVex >> 2) & 3;
+          const bool VL = (D.FexcVex & 16) != 0;
+          const uint8_t VOp = D.FexcVexOp;
+          if (VMap == 1 && VPP == 0 && VOp == 0x77) continue; // vzeroupper/vzeroall writes zero only
+          if (!VL) continue; // 128-bit VEX architecturally only zeros avx_high
+          if (D.Dest.IsGPR()) {
+            const auto g = D.Dest.Data.GPR.GPR;
+            if (g >= FEXCore::X86State::REG_XMM_0 && g <= FEXCore::X86State::REG_XMM_15) {
+              FexcBlockMayWriteNonZero[u] |= uint16_t(1u << (g - FEXCore::X86State::REG_XMM_0));
+            }
+          } else if (D.Dest.IsNone()) {
+            FexcBlockMayWriteNonZero[u] = 0xFFFFu;
+          }
+        }
+      }
+      if (fexc_region) {
+        for (const auto& E : fexc_region_edges) {
+          int u = -1, v = -1;
+          for (size_t bi = 0; bi < FexcNumBlocks; ++bi) {
+            if (u < 0 && E.src_pc >= CodeBlocks[bi].Entry && E.src_pc < CodeBlocks[bi].Entry + CodeBlocks[bi].Size) {
+              u = int(bi);
+            }
+            if (v < 0 && E.target_rip == CodeBlocks[bi].Entry) {
+              v = int(bi);
+            }
+          }
+          if (u >= 0 && v >= 0) {
+            FexcCfgSuccs[u] |= (1u << v);
+            FexcCfgPreds[v] |= (1u << u);
+          }
+        }
+      } else {
+        // Extended blocks (--ext-conds): linear fall-through chain plus any direct internal branch targets.
+        for (size_t u = 0; u < FexcNumBlocks; ++u) {
+          if (u + 1 < FexcNumBlocks) {
+            FexcCfgSuccs[u] |= (1u << (u + 1));
+            FexcCfgPreds[u + 1] |= (1u << u);
+          }
+          const auto& B = CodeBlocks[u];
+          if (B.NumInstructions > 0) {
+            const auto& Last = B.DecodedInstructions[B.NumInstructions - 1];
+            const uint8_t LM = Last.FexcMap, LOp = Last.OPRaw;
+            const bool IsDirectBr =
+              (LM == FEXC_MAP_PRIMARY && (LOp == 0xEB || LOp == 0xE9 || (LOp >= 0x70 && LOp <= 0x7F) || (LOp >= 0xE0 && LOp <= 0xE3))) ||
+              (LM == FEXC_MAP_TWO && (LOp >= 0x80 && LOp <= 0x8F));
+            if (IsDirectBr) {
+              const uint64_t Target = Last.PC + Last.InstSize + uint64_t(int64_t(Last.Src[0].Literal()));
+              for (size_t v = 0; v < FexcNumBlocks; ++v) {
+                if (CodeBlocks[v].Entry == Target) {
+                  FexcCfgSuccs[u] |= (1u << v);
+                  FexcCfgPreds[v] |= (1u << u);
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
       const auto& Block = CodeBlocks[j];
 
@@ -599,6 +674,66 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
+      if (FexcTrackZeroCfg && j > 0) {
+        const uint32_t Preds = FexcCfgPreds[j];
+        const uint32_t EmittedPreds = Preds & FexcEmittedBlocks;
+        const uint32_t UnemittedPreds = Preds & ~FexcEmittedBlocks;
+        uint16_t InMem = 0, InPin = 0;
+        if (EmittedPreds != 0) {
+          InMem = 0xFFFFu;
+          InPin = 0xFFFFu;
+          for (uint32_t m = EmittedPreds; m;) {
+            const uint32_t p = std::countr_zero(m);
+            m &= m - 1;
+            InMem &= FexcBlockOutZeroMem[p];
+            InPin &= FexcBlockOutZeroPin[p];
+          }
+          if (UnemittedPreds != 0 && (InMem != 0 || InPin != 0)) {
+            // Check whether block `j` dominates every unemitted predecessor (natural loop back-edge):
+            // reachability from entry block 0 without passing through `j`.
+            uint32_t ReachNoJ = 1u;
+            for (uint32_t W = 1u; W;) {
+              const uint32_t u = std::countr_zero(W);
+              W &= W - 1;
+              uint32_t Next = FexcCfgSuccs[u] & ~(1u << j) & ~ReachNoJ;
+              ReachNoJ |= Next;
+              W |= Next;
+            }
+            if ((ReachNoJ & UnemittedPreds) != 0) {
+              InMem = 0;
+              InPin = 0;
+            } else {
+              // All blocks reachable from `j` that can reach an unemitted back-edge predecessor form the cycle body.
+              uint32_t FwdFromJ = 1u << j;
+              for (uint32_t W = FwdFromJ; W;) {
+                const uint32_t u = std::countr_zero(W);
+                W &= W - 1;
+                uint32_t Next = FexcCfgSuccs[u] & ~FwdFromJ;
+                FwdFromJ |= Next;
+                W |= Next;
+              }
+              uint32_t BwdToBack = UnemittedPreds;
+              for (uint32_t W = BwdToBack; W;) {
+                const uint32_t v = std::countr_zero(W);
+                W &= W - 1;
+                uint32_t Prev = FexcCfgPreds[v] & FwdFromJ & ~BwdToBack;
+                BwdToBack |= Prev;
+                W |= Prev;
+              }
+              uint32_t CycleBlocks = FwdFromJ & BwdToBack;
+              uint16_t Kill = 0;
+              for (uint32_t m = CycleBlocks; m;) {
+                const uint32_t b = std::countr_zero(m);
+                m &= m - 1;
+                Kill |= FexcBlockMayWriteNonZero[b];
+              }
+              InMem &= ~Kill;
+              InPin &= ~Kill;
+            }
+          }
+        }
+        Thread->OpDispatcher->FexcSetAVXHighZeroState(InMem, InPin);
+      }
 
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
@@ -753,9 +888,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           const bool IsSimplePrimaryMem = (M == FEXC_MAP_PRIMARY) && (
             (Op >= 0x88 && Op <= 0x8B) || ((Op == 0xC6 || Op == 0xC7) && ModRMReg == 0) ||
             (Op <= 0x3B && (Op & 7) <= 3) || (Op >= 0x80 && Op <= 0x85) ||
-            Op == 0x69 || Op == 0x6B || (Op >= 0x50 && Op <= 0x5F) || (Op == 0x8F && ModRMReg == 0));
+            Op == 0x63 || Op == 0x69 || Op == 0x6B || (Op >= 0x50 && Op <= 0x5F) || (Op == 0x8F && ModRMReg == 0));
           const bool IsSimpleTwoByteMem =
             (M == FEXC_MAP_TWO && (
+              (Op >= 0x40 && Op <= 0x4F) ||
               Op == 0xB6 || Op == 0xB7 || Op == 0xBE || Op == 0xBF || Op == 0xAF ||
               (Op >= 0x10 && Op <= 0x17) || (Op >= 0x28 && Op <= 0x2F) || (Op >= 0x51 && Op <= 0x5F))) ||
             ((M == FEXC_MAP_TWO_66 || M == FEXC_MAP_TWO_F2 || M == FEXC_MAP_TWO_F3) && (
@@ -874,6 +1010,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             Thread->OpDispatcher->NrConstants = 0;
           }
           Thread->OpDispatcher->FexcSegBegin(fexc_slice1 && FexcSlice1::FexcSegLimited(*DecodedInfo));   // natemu (M2 checkpoint C)
+          Thread->OpDispatcher->FexcResetBlockOutCapture();
           auto FexcAvxStartBlock = Thread->OpDispatcher->GetCurrentBlock();
           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
           if (fexc_slice1 && FexcAvxMap.Active) {
@@ -949,6 +1086,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           if (i + 1 < InstsInBlock && j + 1 < CodeBlocks.size() && fexc_ext_stop < 0) fexc_ext_stop = int(j);   // natemu experiment
           break;
         }
+      }
+      if (FexcTrackZeroCfg) {
+        FexcBlockOutZeroMem[j] = Thread->OpDispatcher->FexcFinalBlockOutZeroMem();
+        FexcBlockOutZeroPin[j] = Thread->OpDispatcher->FexcFinalBlockOutZeroPin();
+        FexcEmittedBlocks |= (1u << j);
       }
     }
 

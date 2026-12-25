@@ -195,7 +195,7 @@ DEF_OP(StoreRegister) {
 
     if (HostSupportsAVX256) {
       mov(ARMEmitter::SubRegSize::i64Bit, guest.Z(), PRED_TMP_32B.Merging(), host.Z());
-    } else {
+    } else if (host.Idx() != guest.Idx()) {
       mov(guest.Q(), host.Q());
     }
   } else {

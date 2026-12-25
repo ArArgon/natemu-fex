@@ -158,6 +158,8 @@ public:
     FexcMMXSet = false;
 
     FlushRegisterCache();
+    RegCache.AVXHighZeroInMem = 0;
+    RegCache.AVXHighZeroInPin = 0;
 
     // Start block in X87 state.
     // This is important to ensure that blocks always start with the same state independently of predecessors
@@ -173,33 +175,50 @@ public:
     ClearCachedNamedConstants();
   }
 
+  uint16_t FexcBlockOutZeroMem = 0;
+  uint16_t FexcBlockOutZeroPin = 0;
+  bool FexcBlockOutCaptured = false;
+  void FexcResetBlockOutCapture() { FexcBlockOutCaptured = false; }
+  void FexcCaptureBlockOutZero() {
+    FexcBlockOutZeroMem = FexcGetAVXHighZeroInMem();
+    FexcBlockOutZeroPin = FexcGetAVXHighZeroInPin();
+    FexcBlockOutCaptured = true;
+  }
+
   IRPair<IROp_Jump> Jump() {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     return _Jump();
   }
   IRPair<IROp_Jump> Jump(Ref _TargetBlock) {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     return _Jump(_TargetBlock);
   }
   IRPair<IROp_CondJump> CondJump(Ref _Cmp1, Ref _Cmp2, Ref _TrueBlock, Ref _FalseBlock, CondClass _Cond = CondClass::NEQ,
                                  IR::OpSize _CompareSize = OpSize::iInvalid) {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     return _CondJump(_Cmp1, _Cmp2, _TrueBlock, _FalseBlock, _Cond, _CompareSize);
   }
   IRPair<IROp_CondJump> CondJump(Ref ssa0, CondClass cond = CondClass::NEQ) {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     return _CondJump(ssa0, cond);
   }
   IRPair<IROp_CondJump> CondJump(Ref ssa0, Ref ssa1, Ref ssa2, CondClass cond = CondClass::NEQ) {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     return _CondJump(ssa0, ssa1, ssa2, cond);
   }
   IRPair<IROp_CondJump> CondJumpNZCV(CondClass Cond) {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     return _CondJump(InvalidNode, InvalidNode, InvalidNode, InvalidNode, Cond, OpSize::iInvalid, true);
   }
   IRPair<IROp_CondJump> CondJumpBit(Ref Src, unsigned Bit, bool Set) {
     FlushRegisterCache();
+    FexcCaptureBlockOutZero();
     auto InlineConst = _InlineConstant(Bit);
     auto Cond = Set ? CondClass::TSTNZ : CondClass::TSTZ;
     return _CondJump(Src, InlineConst, InvalidNode, InvalidNode, Cond, OpSize::iInvalid, false);
@@ -1328,6 +1347,25 @@ public:
   bool FexcHasDirtyAVXHigh() const {
     return (RegCache.Written & (((1ull << (AVXHigh15Index - AVXHigh0Index + 1)) - 1) << AVXHigh0Index)) != 0;
   }
+  uint16_t FexcGetAVXHighZeroInMem() const {
+    const uint16_t Dirty = uint16_t((RegCache.Written >> AVXHigh0Index) & 0xFFFFu);
+    return RegCache.AVXHighZeroInMem & ~Dirty;
+  }
+  uint16_t FexcGetAVXHighZeroInPin() const {
+    const uint16_t Dirty = uint16_t((RegCache.Written >> AVXHigh0Index) & 0xFFFFu);
+    return RegCache.AVXHighZeroInPin & ~Dirty;
+  }
+  uint16_t FexcFinalBlockOutZeroMem() const {
+    return FexcBlockOutCaptured ? FexcBlockOutZeroMem : FexcGetAVXHighZeroInMem();
+  }
+  uint16_t FexcFinalBlockOutZeroPin() const {
+    return FexcBlockOutCaptured ? FexcBlockOutZeroPin : FexcGetAVXHighZeroInPin();
+  }
+  void FexcSetAVXHighZeroState(uint16_t ZeroInMem, uint16_t ZeroInPin) {
+    RegCache.AVXHighZeroInMem = ZeroInMem;
+    RegCache.AVXHighZeroInPin = ZeroInPin;
+    FexcBlockOutCaptured = false;
+  }
   void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false) {
     // At block boundaries, fix up the carry flag.
     if (!SRAOnly) {
@@ -1347,7 +1385,6 @@ public:
         DefIndex = 0;
       }
       RegCache.Index = 0;
-      RegCache.AVXHighZeroInMem = 0;
       RegCache.AVXHighClock = 0;
     }
 
@@ -1446,9 +1483,17 @@ public:
         Ref R = _StoreRegister(Value, VectorSize);
         R->Reg = PhysicalRegister(RegClass::FPRFixed, Index - FPR0Index).Raw;
       } else if (Index >= AVXHigh0Index && fexc_slice1 && fexc_region && fexc_region_xmm_to_pin[Index - AVXHigh0Index] >= 0) {
-        const uint8_t Slot = uint8_t(fexc_region_xmm_to_pin[Index - AVXHigh0Index]);
-        Ref R = _StoreRegister(Value, VectorSize);
+        const uint32_t r = Index - AVXHigh0Index;
+        const uint8_t Slot = uint8_t(fexc_region_xmm_to_pin[r]);
+        const bool IsZero = IsNamedVectorZero(Value);
+        Ref StoreVal = IsZero ? LoadUncachedZeroVector(VectorSize) : Value;
+        Ref R = _StoreRegister(StoreVal, VectorSize);
         R->Reg = PhysicalRegister(RegClass::FPRFixed, 16 + Slot).Raw;
+        if (IsZero) {
+          RegCache.AVXHighZeroInPin |= uint16_t(1u << r);
+        } else {
+          RegCache.AVXHighZeroInPin &= ~uint16_t(1u << r);
+        }
       } else if (Index == DFIndex) {
         _StoreContextGPR(OpSize::i8Bit, Value, offsetof(Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
       } else {
@@ -2234,10 +2279,11 @@ private:
     // The index of the current instruction in the current block.
     uint32_t Index;
 
-    // natemu: LRU touch timestamps and known-zero memory tracking for AVXHigh0..15.
+    // natemu: LRU touch timestamps and known-zero memory/pin tracking for AVXHigh0..15.
     uint32_t AVXHighTouch[16];
     uint32_t AVXHighClock;
     uint16_t AVXHighZeroInMem;
+    uint16_t AVXHighZeroInPin;
   } RegCache {};
 
   void InvalidateReg(uint8_t Index) {
@@ -2268,8 +2314,15 @@ private:
       if (Index == DFIndex) {
         RegCache.Value[Index] = _LoadDF();
       } else if (Index >= AVXHigh0Index && fexc_slice1 && fexc_region && fexc_region_xmm_to_pin[Index - AVXHigh0Index] >= 0) {
-        const uint8_t Slot = uint8_t(fexc_region_xmm_to_pin[Index - AVXHigh0Index]);
-        RegCache.Value[Index] = _LoadRegister(16 + Slot, RegClass::FPR, Size);
+        const uint32_t r = Index - AVXHigh0Index;
+        if (RegCache.AVXHighZeroInPin & (1u << r)) {
+          RegCache.Value[Index] = LoadZeroVector(Size);
+        } else {
+          const uint8_t Slot = uint8_t(fexc_region_xmm_to_pin[r]);
+          RegCache.Value[Index] = _LoadRegister(16 + Slot, RegClass::FPR, Size);
+        }
+      } else if (Index >= AVXHigh0Index && fexc_slice1 && (RegCache.AVXHighZeroInMem & (1u << (Index - AVXHigh0Index)))) {
+        RegCache.Value[Index] = LoadZeroVector(Size);
       } else if ((Index >= MM0Index && Index <= MM7Index) || Index >= AVXHigh0Index) {
         RegCache.Value[Index] = _LoadContext(Size, Class, Offset);
 
@@ -2376,7 +2429,8 @@ private:
         // so exit epilogues and AVXHIGHMAP augmentation always write it back.
         fexc_region_pin_ro[PinSlot] = false;
       }
-      if (!IsPinned && fexc_slice1 && IsNamedVectorZero(Value) && (RegCache.AVXHighZeroInMem & (1u << r))) {
+      if (fexc_slice1 && IsNamedVectorZero(Value) &&
+          (IsPinned ? ((RegCache.AVXHighZeroInPin & (1u << r)) != 0) : ((RegCache.AVXHighZeroInMem & (1u << r)) != 0))) {
         RegCache.Written &= ~Bit;
       } else {
         RegCache.Written |= Bit;
