@@ -675,7 +675,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
-  RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size() + 4);
+  RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size() + kFexcMaxRegionPins);
   RAPass->SetNumPairRegs(PairRegisters);
 
   {
@@ -920,6 +920,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   SSANodeMultiplier = 24;
   FexcAlignSeed.assign(IR->GetHeader()->BlockCount, ~0u & ~3u & ~(1u << 31));
   FexcAlign16Seed.assign(IR->GetHeader()->BlockCount, ~0u & ~3u & ~(1u << 31));
+  FexcAlign32Seed.assign(IR->GetHeader()->BlockCount, ~0u & ~3u & ~(1u << 31));
 
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
@@ -963,10 +964,11 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   // natemu --push-run: fixed-point carried alignment masks across blocks. Entry points always start with 0.
   // In Variant C region mode, non-entry RegionStops are preemption exits in `tail` (never direct entry points) and
-  // backedges are solved by monotone seed refinement (`FexcAlignSeed` + `AlignRestart`) over the <=16-block CFG.
+  // backedges are solved by monotone seed refinement (`FexcAlignSeed` + `AlignRestart`) over the <=32-block CFG.
   FexcCarried.assign(IR->GetHeader()->BlockCount, {});
   FexcAlignIn.assign(IR->GetHeader()->BlockCount, 0);
   FexcAlign16In.assign(IR->GetHeader()->BlockCount, 0);
+  FexcAlign32In.assign(IR->GetHeader()->BlockCount, 0);
   FexcAlignEmitted.assign(IR->GetHeader()->BlockCount, 0);
   FexcAlignRestart = false;
   if (fexc_slice1) {
@@ -1122,8 +1124,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       const auto& C = FexcCarried[ID];
       FexcAlignedMask = fexc_push_run && !C.Bad && C.Seen ? (C.Mask & FexcAlignSeed[ID]) : 0;
       FexcAligned16Mask = !fexc_step_unit && !C.Bad && C.Seen ? (C.Mask16 & FexcAlign16Seed[ID]) : 0;
+      FexcAligned32Mask = !fexc_step_unit && !C.Bad && C.Seen ? (C.Mask32 & FexcAlign32Seed[ID]) : 0;
       FexcAlignIn[ID] = FexcAlignedMask;
       FexcAlign16In[ID] = FexcAligned16Mask;
+      FexcAlign32In[ID] = FexcAligned32Mask;
       FexcAlignEmitted[ID] = 1;
     }
     if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;

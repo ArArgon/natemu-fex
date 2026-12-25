@@ -608,14 +608,15 @@ private:
   // natemu --push-run & 16-byte align tracking: per IR block, the aligned registers its jumps carry to it (intersection)
   // and whether one did; a block that is an entry point or the target of a jump from itself or a later block (emitted
   // after its start) gets none.
-  struct FexcCarry { uint32_t Mask = ~0u, Mask16 = ~0u; bool Seen = false, Bad = false; };
+  struct FexcCarry { uint32_t Mask = ~0u, Mask16 = ~0u, Mask32 = ~0u; bool Seen = false, Bad = false; };
   fextl::vector<FexcCarry> FexcCarried;
-  fextl::vector<uint32_t> FexcAlignSeed, FexcAlignIn, FexcAlign16Seed, FexcAlign16In;
+  fextl::vector<uint32_t> FexcAlignSeed, FexcAlignIn, FexcAlign16Seed, FexcAlign16In, FexcAlign32Seed, FexcAlign32In;
   fextl::vector<uint8_t> FexcAlignEmitted;
   bool FexcAlignRestart {};
   void FexcCarryJump(IR::OrderedNodeWrapper Target);
   uint32_t FexcAlignedMask {};     // natemu --push-run: the registers known 8-byte (4-byte in 32-bit) aligned here
   uint32_t FexcAligned16Mask {};   // natemu slice1: the registers known 16-byte aligned here (from a prior ALIGN check)
+  uint32_t FexcAligned32Mask {};   // natemu slice1: the registers known 32-byte aligned here (from a prior 32B ALIGN check)
   fextl::vector<size_t> FexcPendingFused;
   // natemu Stage 2 Variant C: shared single `b .` (RELOC_DISPATCH_BRANCH) tail word for multi-RET/computed regions.
   ARMEmitter::ForwardLabel FexcSharedDispatchLabel {};
