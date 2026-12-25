@@ -555,7 +555,7 @@ private:
   void FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32_t Begin);
   // natemu (fexc), profile slice1: address guard, split-store check and branch-target check, with out-of-line brk stubs
   // whose PCs are guard/split sites (same file).
-  void FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node);
+  bool FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node);
   void FexcHoistPlan();   // natemu: shim/fexc_sites.inc, the SIMD DE screen's hoisted constants
   void FexcHoistEmit();
   void FexcRegionPinEmitPrologue();   // Tier 3: load pinned avx_high halves once at region entry

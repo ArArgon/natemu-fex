@@ -1129,9 +1129,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
       FexcEnsureRoom(0);
-      if (fexc_slice1) FexcBeforeOp(IROp, CodeNode);
+      const bool FexcHandled = fexc_slice1 && FexcBeforeOp(IROp, CodeNode);
       const uint32_t FexcBegin = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
-      switch (IROp->Op) {
+      if (!FexcHandled) {
+        switch (IROp->Op) {
 #define REGISTER_OP(op, x) \
   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
 
@@ -1139,7 +1140,8 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 #include <FEXCore/IR/IRDefines_Dispatch.inc>
 #undef REGISTER_OP
 
-      default: Op_Unhandled(IROp, CodeNode); break;
+        default: Op_Unhandled(IROp, CodeNode); break;
+        }
       }
       FexcAfterOp(IROp, CodeNode, FexcBegin);
     }
