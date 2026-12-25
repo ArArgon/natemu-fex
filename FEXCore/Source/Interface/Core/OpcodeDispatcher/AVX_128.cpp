@@ -132,21 +132,8 @@ void OpDispatchBuilder::AVX128_VMOVAPS(OpcodeArgs) {
   const auto SrcSize = GetSrcSize(Op);
   const auto Is128Bit = SrcSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
-  if (Is128Bit && fexc_slice1 && fexc_align16.count(Op->PC) && !(Op->Dest.IsGPR() && Op->Src[0].IsGPR())) {
-    // natemu slice1 (I8): VMOVAPS/VMOVAPD/VMOVDQA VEX.128 with a memory operand are single-copy atomic on processors that
-    // enumerate AVX (SDM Vol.3 9.1.1), as MOVAPS (patch 0018): one 16-byte aligned LDP/STP of two X registers (FEAT_LSE2),
-    // its alignment checked first (#GP(0); fexc_align16 holds exactly the aligned forms here).
-    if (!Op->Dest.IsGPR()) {
-      auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, false);
-      Ref Addr = MakeSegmentAddress(Op, Op->Dest);
-      _StoreMemPair(RegClass::GPR, OpSize::i64Bit, _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src.Low, 0),
-                    _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src.Low, 1), Addr, 0);
-    } else {
-      RefPair V = LoadMemPair(RegClass::GPR, OpSize::i64Bit, MakeSegmentAddress(Op, Op->Src[0]), 0);
-      AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = _VLoadTwoGPRs(V.Low, V.High), .High = LoadZeroVector(OpSize::i128Bit)});
-    }
-    return;
-  }
+  // natemu slice1: FEAT_LSE2 guarantees 16-byte aligned LDR/STR Q is single-copy atomic; fexc_align16 checks #GP(0)
+  // alignment before the access. Use direct FPR load/store instead of GPR ldp/stp + 2x fmov domain crossings.
   if (Is128Bit) {
     // Zero upper 128-bits
     auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, false);

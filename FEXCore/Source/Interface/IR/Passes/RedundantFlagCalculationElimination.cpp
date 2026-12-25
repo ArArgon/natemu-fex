@@ -165,6 +165,8 @@ private:
   unsigned FlagsForCondClassType(CondClass Cond);
   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+  bool SinkComissFlags(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, uint32_t TrueID, uint32_t FalseID,
+                       ControlFlowGraph& CFG);
   CondClass X86ToArmFloatCond(CondClass X86);
   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
@@ -478,26 +480,34 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   // Table of x86 condition codes that map to arm64 condition codes, in the
   // sense that fcmp+axflag+branch(x86) is equivalent to fcmp+branch(arm).
   //
-  // E would be "equal or unordered", no condition code.
-  // G would be "greater than or less than", no condition code.
+  // Raw Arm FCMP/FCMPE NZCV: GT=0010, EQ=0110, LT=1000, UN=0011.
+  //   jae (CF=0: GT|EQ)       -> UGE -> FGE (N==V): GT=T, EQ=T, LT=F, UN=F
+  //   ja  (CF=0&ZF=0: GT)     -> UGT -> FGT (Z=0&N==V): GT=T, EQ=F, LT=F, UN=F
+  //   jb  (CF=1: LT|UN)       -> ULT -> SLT (N!=V): GT=F, EQ=F, LT=T, UN=T
+  //   jbe (CF=1|ZF=1: LT|EQ|UN)-> ULE -> SLE (Z=1|N!=V): GT=F, EQ=T, LT=T, UN=T
   //
-  // SF/OF conditions are trivial and therefore shouldn't actually be generated
+  // E/LE would be "equal or unordered" (since SF=OF=0 after COMISS), which has
+  // no single raw Arm FCMP condition code (raw Arm SLE is true on LT too!).
   switch (X86) {
-  case CondClass::UGE /* A  */: return CondClass::FGE /* GE */;
-  case CondClass::UGT /* AE */: return CondClass::FGT /* GT */;
+  case CondClass::UGE /* AE */: return CondClass::FGE /* GE */;
+  case CondClass::UGT /* A  */: return CondClass::FGT /* GT */;
   case CondClass::ULT /* B  */: return CondClass::SLT /* LT */;
   case CondClass::ULE /* BE */: return CondClass::SLE /* LE */;
-  case CondClass::SLE /* LE */: return CondClass::SLE /* LE */;
   default: return CondClass::AL;
   }
 }
 
 void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
-  // Skip past StoreRegisters at the end -- they don't touch flags.
+  // Skip past StoreRegisters / StorePF / StoreAF / GuestOpcode / InvalidateFlags at the end -- they don't touch NZCV.
   auto PrevWrap = CodeNode->Header.Previous;
-  while (CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREREGISTER ||
-         CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREPF || CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREAF) {
-    PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
+  while (true) {
+    auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op;
+    if (PrevOp == OP_STOREREGISTER || PrevOp == OP_STOREPF || PrevOp == OP_STOREAF ||
+        PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS) {
+      PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
+      continue;
+    }
+    break;
   }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
@@ -535,6 +545,189 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   // dead after the jump. The jump does not read flags anymore.  There is no
   // intervening instruction. Therefore the compare is dead.
   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
+}
+
+bool DeadFlagCalculationEliminination::SinkComissFlags(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode,
+                                                       uint32_t TrueID, uint32_t FalseID, ControlFlowGraph& CFG) {
+  if (!Op->FromNZCV || TrueID == FalseID) {
+    return false;
+  }
+
+  const uint32_t TrueFlags = CFG.Get(TrueID)->Flags;
+  const uint32_t FalseFlags = CFG.Get(FalseID)->Flags;
+
+  auto TrySinkTo = [&](OrderedNodeWrapper SinkBlockWrap, uint32_t SinkID, uint32_t SinkFlags, uint32_t OtherFlags) -> bool {
+    if (CFG.Get(SinkID)->Predecessors.size() != 1 || FexcIsCanonicalStop(SinkID)) {
+      return false;
+    }
+    auto SinkBlockNode = CurrentIR.GetNode(SinkBlockWrap);
+    auto SinkBlockOp = CurrentIR.GetOp<IROp_CodeBlock>(SinkBlockNode);
+    if (SinkBlockOp->EntryPoint) {
+      return false;
+    }
+    auto BeginNode = CurrentIR.GetNode(SinkBlockOp->Begin);
+    auto FirstWrap = BeginNode->Header.Next;
+    while (true) {
+      auto FirstOp = CurrentIR.GetOp<IROp_Header>(FirstWrap)->Op;
+      if (FirstOp == OP_CONSTANT || FirstOp == OP_INLINECONSTANT || FirstOp == OP_INLINEENTRYPOINTOFFSET) {
+        FirstWrap = CurrentIR.GetNode(FirstWrap)->Header.Next;
+        continue;
+      }
+      if (FirstOp != OP_EXITFUNCTION && FirstOp != OP_GUESTOPCODE) {
+        return false;
+      }
+      break;
+    }
+
+    Ref StorePFNode = nullptr;
+    Ref StoreAFNode = nullptr;
+    auto CurWrap = CodeNode->Header.Previous;
+    while (true) {
+      auto CurNode = CurrentIR.GetNode(CurWrap);
+      auto CurOp = CurrentIR.GetOp<IROp_Header>(CurNode)->Op;
+      if (CurOp == OP_STOREREGISTER || CurOp == OP_STOREPF || CurOp == OP_STOREAF ||
+          CurOp == OP_GUESTOPCODE || CurOp == OP_INVALIDATEFLAGS) {
+        if (CurOp == OP_STOREPF && !StorePFNode) {
+          StorePFNode = CurNode;
+        } else if (CurOp == OP_STOREAF && !StoreAFNode) {
+          StoreAFNode = CurNode;
+        }
+        CurWrap = CurNode->Header.Previous;
+        continue;
+      }
+      break;
+    }
+
+    auto PrevNode = CurrentIR.GetNode(CurWrap);
+    auto PrevOp = CurrentIR.GetOp<IROp_Header>(PrevNode);
+
+    const CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
+    const bool SinkAxflag = PrevOp->Op == OP_AXFLAG && PrevOp->Args[0].IsInvalid() && ArmCond != CondClass::AL &&
+                            (OtherFlags & FLAG_NZCV) == 0 && (SinkFlags & FLAG_NZCV) != 0;
+
+    // ComissFlags() emits V_inv (NZCVSelect), StorePF, StoreAF directly before AXFlag.
+    // Scan backwards from PrevNode (stopping at any NZCV writer, fault point, or block start) to find them.
+    if (PrevOp->Op == OP_AXFLAG) {
+      auto WalkWrap = PrevNode->Header.Previous;
+      while (true) {
+        auto WalkNode = CurrentIR.GetNode(WalkWrap);
+        auto WalkOp = CurrentIR.GetOp<IROp_Header>(WalkNode);
+        if (WalkOp->Op == OP_BEGINBLOCK || WalkOp->Op == OP_FCMP) {
+          break;
+        }
+        if ((Classify(WalkOp).Write() & FLAG_NZCV) != 0 || IR::ImplicitFlagClobber(WalkOp->Op) ||
+            (fexc_slice1 && FexcPrecision::FaultPoint(WalkOp->Op))) {
+          break;
+        }
+        if (WalkOp->Op == OP_STOREPF && !StorePFNode) {
+          StorePFNode = WalkNode;
+        } else if (WalkOp->Op == OP_STOREAF && !StoreAFNode) {
+          StoreAFNode = WalkNode;
+        }
+        WalkWrap = WalkNode->Header.Previous;
+      }
+    }
+
+    bool SinkPF = false;
+    Ref VNode = nullptr;
+    IR::OpSize VSize = OpSize::i64Bit;
+    IR::OpSize PFSize = OpSize::i8Bit;
+    CondClass VCond = CondClass::FNU;
+    uint64_t VC0 = 1, VC1 = 0;
+    if (SinkAxflag && StorePFNode && (OtherFlags & FLAG_P) == 0 && (SinkFlags & FLAG_P) != 0) {
+      auto StorePFOp = CurrentIR.GetOp<IROp_StorePF>(StorePFNode);
+      PFSize = StorePFOp->Header.Size;
+      VNode = CurrentIR.GetNode(StorePFOp->Value);
+      auto VOp = CurrentIR.GetOp<IROp_Header>(VNode);
+      if (VNode->GetUses() == 1 && VOp->Op == OP_NZCVSELECT) {
+        auto VSel = VOp->C<IROp_NZCVSelect>();
+        if (VSel->Cond == CondClass::FNU || VSel->Cond == CondClass::VC) {
+          auto C0Op = CurrentIR.GetOp<IROp_Header>(VSel->TrueVal);
+          auto C1Op = CurrentIR.GetOp<IROp_Header>(VSel->FalseVal);
+          if (C0Op->Op == OP_INLINECONSTANT && C1Op->Op == OP_INLINECONSTANT) {
+            // Confirm VNode is in this block before PrevNode with no intervening NZCV clobber or fault point.
+            bool Found = false;
+            bool Clean = true;
+            auto WalkWrap = PrevNode->Header.Previous;
+            while (true) {
+              auto WalkNode = CurrentIR.GetNode(WalkWrap);
+              if (WalkNode == VNode) {
+                Found = true;
+                break;
+              }
+              auto WalkOp = CurrentIR.GetOp<IROp_Header>(WalkNode);
+              if (WalkOp->Op == OP_BEGINBLOCK) {
+                break;
+              }
+              if ((Classify(WalkOp).Write() & FLAG_NZCV) != 0 || IR::ImplicitFlagClobber(WalkOp->Op) ||
+                  (fexc_slice1 && FexcPrecision::FaultPoint(WalkOp->Op))) {
+                Clean = false;
+                break;
+              }
+              WalkWrap = WalkNode->Header.Previous;
+            }
+            if (Found && Clean) {
+              SinkPF = true;
+              VSize = VOp->Size;
+              VCond = VSel->Cond;
+              VC0 = C0Op->C<IROp_InlineConstant>()->Constant;
+              VC1 = C1Op->C<IROp_InlineConstant>()->Constant;
+            }
+          }
+        }
+      }
+    }
+
+    bool SinkAF = false;
+    Ref ANode = nullptr;
+    IR::OpSize AFSize = OpSize::i8Bit;
+    uint64_t AFConst = 0;
+    if (StoreAFNode && (OtherFlags & FLAG_A) == 0 && (SinkFlags & FLAG_A) != 0) {
+      auto StoreAFOp = CurrentIR.GetOp<IROp_StoreAF>(StoreAFNode);
+      AFSize = StoreAFOp->Header.Size;
+      ANode = CurrentIR.GetNode(StoreAFOp->Value);
+      auto AOp = CurrentIR.GetOp<IROp_Header>(ANode);
+      if (AOp->Op == OP_CONSTANT) {
+        SinkAF = true;
+        AFConst = AOp->C<IROp_Constant>()->Constant;
+      } else if (AOp->Op == OP_INLINECONSTANT) {
+        SinkAF = true;
+        AFConst = AOp->C<IROp_InlineConstant>()->Constant;
+      }
+    }
+
+    if (!SinkAxflag && !SinkPF && !SinkAF) {
+      return false;
+    }
+
+    Ref SavedCursor = IREmit->GetWriteCursor();
+    IREmit->SetWriteCursor(BeginNode);
+    if (SinkPF) {
+      Ref NewV = IREmit->_NZCVSelect(VSize, VCond, IREmit->_InlineConstant(VC0), IREmit->_InlineConstant(VC1));
+      IREmit->_StorePF(NewV, PFSize);
+      IREmit->Remove(StorePFNode);
+      IREmit->Remove(VNode);
+    }
+    if (SinkAF) {
+      IREmit->_StoreAF(IREmit->_Constant(AFConst), AFSize);
+      IREmit->Remove(StoreAFNode);
+      if (ANode->GetUses() == 0) {
+        IREmit->Remove(ANode);
+      }
+    }
+    if (SinkAxflag) {
+      IREmit->_AXFlag(IREmit->Invalid());
+      Op->Cond = ArmCond;
+      IREmit->Remove(PrevNode);
+    }
+    IREmit->SetWriteCursor(SavedCursor);
+    return true;
+  };
+
+  if (TrySinkTo(Op->TrueBlock, TrueID, TrueFlags, FalseFlags)) {
+    return true;
+  }
+  return TrySinkTo(Op->FalseBlock, FalseID, FalseFlags, TrueFlags);
 }
 
 /**
@@ -853,6 +1046,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV &&
           !FexcIsCanonicalStop(TrueID) && !FexcIsCanonicalStop(FalseID)) {
         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+      } else if (Op->FromNZCV) {
+        if (SinkComissFlags(IREmit, CurrentIR, Op, ExitNode, TrueID, FalseID, CFG)) {
+          CurrentIR = IREmit->ViewIR();
+        }
       }
     }
   }

@@ -919,6 +919,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   RequiresFarARM64Jumps = false;
   SSANodeMultiplier = 24;
   FexcAlignSeed.assign(IR->GetHeader()->BlockCount, ~0u & ~3u & ~(1u << 31));
+  FexcAlign16Seed.assign(IR->GetHeader()->BlockCount, ~0u & ~3u & ~(1u << 31));
 
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
@@ -965,9 +966,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   // backedges are solved by monotone seed refinement (`FexcAlignSeed` + `AlignRestart`) over the <=16-block CFG.
   FexcCarried.assign(IR->GetHeader()->BlockCount, {});
   FexcAlignIn.assign(IR->GetHeader()->BlockCount, 0);
+  FexcAlign16In.assign(IR->GetHeader()->BlockCount, 0);
   FexcAlignEmitted.assign(IR->GetHeader()->BlockCount, 0);
   FexcAlignRestart = false;
-  if (fexc_slice1 && fexc_push_run) {
+  if (fexc_slice1) {
     uint32_t Order = 0;
     fextl::vector<uint32_t> At(IR->GetHeader()->BlockCount, ~0u);
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) At[BlockHeader->C<IR::IROp_CodeBlock>()->ID] = Order++;
@@ -1115,11 +1117,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       }
     }
 
-    {   // natemu --push-run: what the jumps to this block carry intersected with its fixed-point seed, else nothing
+    {   // natemu --push-run & 16-byte align tracking: what the jumps to this block carry intersected with its fixed-point seed
       const auto ID = BlockIROp->ID;
       const auto& C = FexcCarried[ID];
-      FexcAlignedMask = !C.Bad && C.Seen ? (C.Mask & FexcAlignSeed[ID]) : 0;
+      FexcAlignedMask = fexc_push_run && !C.Bad && C.Seen ? (C.Mask & FexcAlignSeed[ID]) : 0;
+      FexcAligned16Mask = !fexc_step_unit && !C.Bad && C.Seen ? (C.Mask16 & FexcAlign16Seed[ID]) : 0;
       FexcAlignIn[ID] = FexcAlignedMask;
+      FexcAlign16In[ID] = FexcAligned16Mask;
       FexcAlignEmitted[ID] = 1;
     }
     if (fexc_x87_run_entry == FEXC_RUN_UNKNOWN && !fexc_x87_run_top) fexc_x87_run = FEXC_RUN_UNKNOWN;
@@ -1144,7 +1148,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
   }
 
-  if (fexc_slice1 && fexc_push_run && FexcAlignRestart) {
+  if (fexc_slice1 && FexcAlignRestart) {
     FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::AlignRestart));
   }
 

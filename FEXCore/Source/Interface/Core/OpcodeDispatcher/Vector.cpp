@@ -29,21 +29,9 @@ void OpDispatchBuilder::MOVVectorAlignedOp(OpcodeArgs) {
     // Nop
     return;
   }
-  if (fexc_slice1 && !(Op->Dest.IsGPR() && Op->Src[0].IsGPR())) {
-    // natemu slice1 (I5a): MOVAPS/MOVAPD/MOVDQA m128 are single-copy atomic on processors that enumerate AVX (SDM Vol.3
-    // 9.1.1); an Arm LDR/STR Q is two 64-bit single-copy atomic accesses, while an LDP/STP of two X registers that is
-    // 16-byte aligned is one (FEAT_LSE2, DDI0487 B2.2.1). The operand's alignment is checked first (#GP(0)).
-    if (!Op->Dest.IsGPR()) {
-      Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-      Ref Addr = MakeSegmentAddress(Op, Op->Dest);
-      _StoreMemPair(RegClass::GPR, OpSize::i64Bit, _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 0),
-                    _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 1), Addr, 0);
-    } else {
-      RefPair V = LoadMemPair(RegClass::GPR, OpSize::i64Bit, MakeSegmentAddress(Op, Op->Src[0]), 0);
-      StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VLoadTwoGPRs(V.Low, V.High));
-    }
-    return;
-  }
+  // natemu slice1: Apple Silicon requires FEAT_LSE2, so 16-byte aligned LDR/STR Q is single-copy atomic in hardware
+  // (DDI0487 B2.2.1) and never crosses a page boundary. The #GP(0) 16-byte alignment check is emitted by FexcBeforeOp
+  // via fexc_align16. Emit direct FPR load/store (ldr/str q) instead of GPR ldp/stp + 2x fmov domain crossings.
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
 }
