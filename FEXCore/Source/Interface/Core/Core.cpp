@@ -930,7 +930,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             Budget = 8;
           }
           if (fexc_region && fexc_region_pin_count > 0 && !IsVZero) {
-            Budget = std::max(0, Budget - int(fexc_region_pin_count));
+            // x64::RAFPR has 14 dynamic FPRs (`v2..v15`); scale deferred avx_high budget to the actual free pool.
+            const int Headroom = IsGather ? 9 : (IsHeavyVec ? 6 : 4);
+            const int FreeFPR = std::max(0, 14 - int(fexc_region_pin_count) - Headroom);
+            Budget = std::min(Budget, FreeFPR);
           }
 
           Thread->OpDispatcher->FexcDeferAVXHigh = (CanDeferWithoutMap || CanUseAvxHighMap);
