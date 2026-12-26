@@ -416,17 +416,17 @@ DEF_OP(Vector_FToI) {
 
   const auto Dst = GetVReg(Node);
   const auto Vector = GetVReg(Op->Vector);
-  // natemu slice1 (I5a): ROUND* with imm8 bit 3 clear raise PE when inexact: frintx (under the instruction's mode).
-  const bool FexcX = FexcRoundBegin(Op->Round);
-  if (FexcX) {
+  // natemu slice1 (I5a): ROUND* with imm8 bit 3 clear raise PE when inexact, which no FRINT with a mode of its own does: a
+  // frintx into v1 raises it (whether a value is integral does not depend on the mode), first, so that a trap leaves Dst.
+  if (FexcRoundInexact()) {
+    const auto X = Op->Round == IR::RoundMode::Host ? Dst : VTMP2;
     if (ElementSize == OpSize) {
-      if (ElementSize == IR::OpSize::i32Bit) frintx(Dst.S(), Vector.S());
-      else frintx(Dst.D(), Vector.D());
+      if (ElementSize == IR::OpSize::i32Bit) frintx(X.S(), Vector.S());
+      else frintx(X.D(), Vector.D());
     } else {
-      frintx(ConvertSubRegSize248(IROp), Dst.Q(), Vector.Q());
+      frintx(SubEmitSize, X.Q(), Vector.Q());
     }
-    FexcRoundEnd(Op->Round);
-    return;
+    if (Op->Round == IR::RoundMode::Host) return;
   }
 
   if (HostSupportsSVE256 && Is256Bit) {

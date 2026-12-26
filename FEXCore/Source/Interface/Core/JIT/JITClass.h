@@ -592,8 +592,7 @@ private:
   void FexcX87End();
   // natemu (fexc), profile slice1 (I6b): PCMPxSTRx's intermediate result by the resident's `svc #STRING` (shim/fexc_sites.inc).
   void FexcStringSvc(const IR::IROp_Header* IROp, IR::Ref Node);
-  bool FexcRoundBegin(IR::RoundMode Mode);
-  void FexcRoundEnd(IR::RoundMode Mode);
+  bool FexcRoundInexact();
   uint32_t FexcNegLoad {};
   // (targets and RIP-relative accesses come from FexcPrecision::Prescan, run before register allocation)
   fextl::map<size_t, ARMEmitter::ForwardLabel> FexcStubs;   // guard/split site index -> its stub

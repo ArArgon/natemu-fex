@@ -783,14 +783,15 @@ DEF_OP(VFToIScalarInsert) {
   const auto SubRegSize = ConvertSubRegSizePair248(IROp);
   const auto RoundMode = Op->Round;
 
-  // natemu slice1 (I5a): ROUNDSS/ROUNDSD with imm8 bit 3 clear raise PE when inexact: frintx (under the instruction's mode).
-  const bool FexcX = FexcRoundBegin(RoundMode);
+  // natemu slice1 (I5a): ROUNDSS/ROUNDSD with imm8 bit 3 clear raise PE when inexact, which no FRINT with a mode of its own does:
+  // a frintx into v1 raises it (whether a value is integral does not depend on the mode), first, so that a trap leaves Dst.
+  const bool FexcX = FexcRoundInexact();
   auto ScalarEmit = [this, SubRegSize, RoundMode, FexcX](ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar) {
     auto Src = *std::get_if<ARMEmitter::VRegister>(&SrcVar);
 
     if (FexcX) {
-      frintx(SubRegSize.Scalar, Dst, Src);
-      return;
+      frintx(SubRegSize.Scalar, RoundMode == IR::RoundMode::Host ? Dst : VTMP2, Src);
+      if (RoundMode == IR::RoundMode::Host) return;
     }
     switch (RoundMode) {
     case IR::RoundMode::Nearest: frintn(SubRegSize.Scalar, Dst, Src); break;
@@ -808,7 +809,6 @@ DEF_OP(VFToIScalarInsert) {
   const auto Vector2 = GetVReg(Op->Vector2);
 
   VFScalarUnaryOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2, FexcUpperZero(Node));
-  if (FexcX) FexcRoundEnd(RoundMode);
 }
 
 DEF_OP(VFCMPScalarInsert) {
